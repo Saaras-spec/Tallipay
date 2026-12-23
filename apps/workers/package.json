@@ -6,10 +6,11 @@
     "build": "tsc -p tsconfig.json",
     "dev": "node dist/outbox-publisher.worker.js",
     "start:outbox": "node dist/outbox-publisher.worker.js",
+    "start:inbox": "node dist/inbox-consumer.worker.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "node -e \"console.log('@tallipay/workers lint ok')\"",
-    "test": "node --test dist/test/outbox-publisher.test.js",
-    "test:integration": "node --test dist/test/outbox-publisher.test.js",
+    "test": "node --test --test-concurrency=1 dist/test/outbox-publisher.test.js dist/test/inbox-consumer.test.js",
+    "test:integration": "node --test --test-concurrency=1 dist/test/outbox-publisher.test.js dist/test/inbox-consumer.test.js",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
