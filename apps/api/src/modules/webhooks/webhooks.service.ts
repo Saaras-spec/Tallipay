@@ -36,6 +36,7 @@ export interface SerializedWebhookDelivery {
   merchantId: string;
   outboxEventId: string;
   eventType: string;
+  secretVersion: number | null;
   status: WebhookDeliveryStatus;
   attemptCount: number;
   attemptHistory: unknown;
@@ -80,6 +81,7 @@ function serializeDelivery(d: {
   merchantId: string;
   outboxEventId: string;
   eventType: string;
+  secretVersion: number | null;
   status: WebhookDeliveryStatus;
   attemptCount: number;
   attemptHistory: unknown;
@@ -99,6 +101,7 @@ function serializeDelivery(d: {
     merchantId: d.merchantId,
     outboxEventId: d.outboxEventId,
     eventType: d.eventType,
+    secretVersion: d.secretVersion,
     status: d.status,
     attemptCount: d.attemptCount,
     attemptHistory: d.attemptHistory,
@@ -557,7 +560,7 @@ export class WebhooksService {
 
       const endpoint = await tx.webhookEndpoint.findFirst({
         where: { id: row.endpoint_id, merchantId: ctx.merchantId },
-        select: { isActive: true, secretVersion: true },
+        select: { isActive: true, secretVersion: true, secretEncrypted: true },
       });
       if (!endpoint || !endpoint.isActive) {
         throw new BadRequestException(
@@ -570,6 +573,7 @@ export class WebhooksService {
         data: {
           status: 'PENDING',
           secretVersion: endpoint.secretVersion,
+          signingSecretEncrypted: endpoint.secretEncrypted,
           nextRetryAt: new Date(),
           claimedBy: null,
           leaseToken: null,

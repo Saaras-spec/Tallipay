@@ -33,7 +33,7 @@ export async function scheduleWebhookDeliveriesInTx(
       isActive: true,
       subscribedEvents: { has: envelope.eventType },
     },
-    select: { id: true, secretVersion: true },
+    select: { id: true, secretVersion: true, secretEncrypted: true },
   });
 
   if (endpoints.length === 0) {
@@ -47,8 +47,8 @@ export async function scheduleWebhookDeliveriesInTx(
     const inserted = await tx.$queryRaw<Array<{ id: string }>>`
       INSERT INTO webhook_deliveries (
         endpoint_id, merchant_id, outbox_event_id, event_type, secret_version,
-        payload, correlation_id, status, attempt_count, attempt_history,
-        next_retry_at, created_at, updated_at
+        signing_secret_encrypted, payload, correlation_id, status, attempt_count,
+        attempt_history, next_retry_at, created_at, updated_at
       )
       VALUES (
         ${ep.id}::uuid,
@@ -56,6 +56,7 @@ export async function scheduleWebhookDeliveriesInTx(
         ${envelope.eventId}::uuid,
         ${envelope.eventType},
         ${ep.secretVersion},
+        ${ep.secretEncrypted},
         ${payloadJson}::jsonb,
         ${envelope.correlationId},
         'PENDING'::webhook_delivery_status,

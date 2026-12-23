@@ -17,6 +17,7 @@ export interface WebhookHttpRequestOptions {
   allowInsecureHttp: boolean;
   allowPrivateNetworkForTest?: boolean;
   dnsLookup?: DnsLookupAllFn;
+  ca?: string | Buffer;
 }
 
 export interface WebhookHttpResponse {
@@ -113,7 +114,11 @@ export async function deliverPinnedWebhookHttp(
   };
 
   const agent = isHttps
-    ? new https.Agent({ keepAlive: false, lookup: pinnedLookup as never })
+    ? new https.Agent({
+        keepAlive: false,
+        lookup: pinnedLookup as never,
+        ...(opts.ca ? { ca: opts.ca } : {}),
+      })
     : new http.Agent({ keepAlive: false, lookup: pinnedLookup as never });
 
   try {

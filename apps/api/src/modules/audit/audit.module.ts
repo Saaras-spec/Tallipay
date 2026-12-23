@@ -10,6 +10,8 @@ const SENSITIVE_KEYS = new Set([
   'accesstoken',
   'secret',
   'secretencrypted',
+  'previoussecretencrypted',
+  'signingsecretencrypted',
   'apikey',
   'keyhash',
   'authorization',
