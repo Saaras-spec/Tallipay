@@ -405,9 +405,16 @@ export class WebhooksService {
         : null;
 
     const updated = await this.prisma.client.$transaction(async (tx) => {
-      const existing = await tx.webhookEndpoint.findFirst({
-        where: { id: endpointId, merchantId: ctx.merchantId },
-      });
+      const locked = await tx.$queryRaw<
+        Array<{ id: string; secret_encrypted: string; secret_version: number }>
+      >`
+        SELECT id, secret_encrypted, secret_version
+        FROM webhook_endpoints
+        WHERE id = ${endpointId}::uuid
+          AND merchant_id = ${ctx.merchantId}::uuid
+        FOR UPDATE
+      `;
+      const existing = locked[0];
       if (!existing) {
         throw new NotFoundException('Webhook endpoint not found');
       }
@@ -416,9 +423,9 @@ export class WebhooksService {
         where: { id: existing.id },
         data: {
           secretEncrypted: newEncrypted,
-          secretVersion: existing.secretVersion + 1,
+          secretVersion: existing.secret_version + 1,
           previousSecretEncrypted:
-            input.gracePeriodSeconds > 0 ? existing.secretEncrypted : null,
+            input.gracePeriodSeconds > 0 ? existing.secret_encrypted : null,
           previousSecretExpiresAt: previousExpiresAt,
         },
       });
@@ -542,10 +549,15 @@ export class WebhooksService {
           `Webhook delivery is already ${row.status} and cannot be manually redelivered concurrently`,
         );
       }
+      if (row.status === 'SUCCEEDED' || row.status === 'DELIVERED') {
+        throw new ConflictException(
+          `Webhook delivery already succeeded (${row.status}) and cannot be manually redelivered`,
+        );
+      }
 
       const endpoint = await tx.webhookEndpoint.findFirst({
         where: { id: row.endpoint_id, merchantId: ctx.merchantId },
-        select: { isActive: true },
+        select: { isActive: true, secretVersion: true },
       });
       if (!endpoint || !endpoint.isActive) {
         throw new BadRequestException(
@@ -557,6 +569,7 @@ export class WebhooksService {
         where: { id: row.id },
         data: {
           status: 'PENDING',
+          secretVersion: endpoint.secretVersion,
           nextRetryAt: new Date(),
           claimedBy: null,
           leaseToken: null,

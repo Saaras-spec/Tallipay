@@ -6,10 +6,10 @@ const ALLOWED_TRANSITIONS: Record<
 > = {
   PENDING: ['PROCESSING'],
   PROCESSING: ['PROCESSING', 'SUCCEEDED', 'PENDING', 'FAILED'], // PROCESSING->PROCESSING only on expired lease recovery
-  SUCCEEDED: ['PENDING'], // manual redelivery
-  DELIVERED: ['PENDING'], // manual redelivery
   FAILED: ['PENDING'], // manual redelivery
   DLQ: ['PENDING'], // manual redelivery
+  SUCCEEDED: [],
+  DELIVERED: [],
 };
 
 export function canTransitionWebhookDelivery(

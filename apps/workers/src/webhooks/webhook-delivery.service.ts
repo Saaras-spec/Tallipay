@@ -25,6 +25,7 @@ export interface ClaimedWebhookDeliveryRow {
   merchant_id: string;
   outbox_event_id: string;
   event_type: string;
+  secret_version: number | null;
   payload: unknown;
   correlation_id: string | null;
   status: WebhookDeliveryStatus;
@@ -117,8 +118,8 @@ export class WebhookDeliveryService {
           WHERE id = ${c.id}::uuid
           RETURNING
             id, endpoint_id, merchant_id, outbox_event_id, event_type,
-            payload, correlation_id, status::text AS status, attempt_count,
-            attempt_history, lease_token::text AS lease_token
+            secret_version, payload, correlation_id, status::text AS status,
+            attempt_count, attempt_history, lease_token::text AS lease_token
         `;
 
         if (updated[0]) {
@@ -172,8 +173,19 @@ export class WebhookDeliveryService {
         errorMsg = 'Webhook endpoint is inactive or not found';
       } else {
         try {
+          const usePreviousSecret =
+            row.secret_version !== null &&
+            row.secret_version === endpoint.secretVersion - 1 &&
+            endpoint.previousSecretEncrypted !== null &&
+            endpoint.previousSecretExpiresAt !== null &&
+            endpoint.previousSecretExpiresAt.getTime() > Date.now();
+
+          const encryptedSecret = usePreviousSecret
+            ? endpoint.previousSecretEncrypted!
+            : endpoint.secretEncrypted;
+
           const secret = decryptWebhookSecret(
-            endpoint.secretEncrypted,
+            encryptedSecret,
             this.encryptionKey,
           );
           const rawBody = JSON.stringify(row.payload ?? {});
