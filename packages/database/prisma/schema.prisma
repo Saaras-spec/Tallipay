@@ -148,6 +148,8 @@ enum ProviderEventStatus {
 
 enum WebhookDeliveryStatus {
   PENDING
+  PROCESSING
+  SUCCEEDED
   DELIVERED
   FAILED
   DLQ
@@ -621,15 +623,17 @@ model InboxEvent {
 // ---------------------------------------------------------------------------
 
 model WebhookEndpoint {
-  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  merchantId       String   @map("merchant_id") @db.Uuid
-  url              String
-  secretEncrypted  String   @map("secret_encrypted")
-  secretVersion    Int      @default(1) @map("secret_version")
-  subscribedEvents String[] @map("subscribed_events")
-  isActive         Boolean  @default(true) @map("is_active")
-  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId              String    @map("merchant_id") @db.Uuid
+  url                     String
+  secretEncrypted         String    @map("secret_encrypted")
+  secretVersion           Int       @default(1) @map("secret_version")
+  previousSecretEncrypted String?   @map("previous_secret_encrypted")
+  previousSecretExpiresAt DateTime? @map("previous_secret_expires_at") @db.Timestamptz(6)
+  subscribedEvents        String[]  @map("subscribed_events")
+  isActive                Boolean   @default(true) @map("is_active")
+  createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   merchant   Merchant          @relation(fields: [merchantId], references: [id], onDelete: Cascade)
   deliveries WebhookDelivery[]
@@ -640,19 +644,28 @@ model WebhookEndpoint {
 }
 
 model WebhookDelivery {
-  id             String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  endpointId     String                @map("endpoint_id") @db.Uuid
-  merchantId     String                @map("merchant_id") @db.Uuid
-  outboxEventId  String                @map("outbox_event_id") @db.Uuid
-  eventType      String                @map("event_type")
-  status         WebhookDeliveryStatus @default(PENDING)
-  attemptCount   Int                   @default(0) @map("attempt_count")
-  lastHttpStatus Int?                  @map("last_http_status")
-  lastError      String?               @map("last_error")
-  nextRetryAt    DateTime?             @map("next_retry_at") @db.Timestamptz(6)
-  deliveredAt    DateTime?             @map("delivered_at") @db.Timestamptz(6)
-  createdAt      DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt      DateTime              @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id               String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  endpointId       String                @map("endpoint_id") @db.Uuid
+  merchantId       String                @map("merchant_id") @db.Uuid
+  outboxEventId    String                @map("outbox_event_id") @db.Uuid
+  eventType        String                @map("event_type")
+  payload          Json?
+  correlationId    String?               @map("correlation_id")
+  status           WebhookDeliveryStatus @default(PENDING)
+  attemptCount     Int                   @default(0) @map("attempt_count")
+  attemptHistory   Json                  @default("[]") @map("attempt_history")
+  lastHttpStatus   Int?                  @map("last_http_status")
+  lastError        String?               @map("last_error")
+  lastResponseBody String?               @map("last_response_body")
+  claimedBy        String?               @map("claimed_by")
+  leaseToken       String?               @map("lease_token") @db.Uuid
+  claimedAt        DateTime?             @map("claimed_at") @db.Timestamptz(6)
+  leaseExpiresAt   DateTime?             @map("lease_expires_at") @db.Timestamptz(6)
+  lastAttemptAt    DateTime?             @map("last_attempt_at") @db.Timestamptz(6)
+  nextRetryAt      DateTime?             @map("next_retry_at") @db.Timestamptz(6)
+  deliveredAt      DateTime?             @map("delivered_at") @db.Timestamptz(6)
+  createdAt        DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime              @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   endpoint    WebhookEndpoint @relation(fields: [endpointId, merchantId], references: [id, merchantId], onDelete: Cascade)
   merchant    Merchant        @relation(fields: [merchantId], references: [id], onDelete: Cascade)
@@ -660,6 +673,7 @@ model WebhookDelivery {
 
   @@unique([endpointId, outboxEventId])
   @@index([merchantId, createdAt(sort: Desc)])
+  @@index([merchantId, status, eventType])
   @@map("webhook_deliveries")
 }
 
