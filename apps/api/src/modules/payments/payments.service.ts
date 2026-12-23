@@ -11,6 +11,8 @@ import { Prisma, type PaymentStatus } from '@tallipay/database';
 import type { SupportedCurrency } from '@tallipay/shared';
 import { PrismaService } from '../../database/database.module';
 import { AuditService } from '../audit/audit.module';
+import { LedgerAccountService } from '../ledger/ledger-account.service';
+import { LedgerPostingService } from '../ledger/ledger-posting.service';
 import { MerchantsService } from '../merchants/merchants.service';
 import type { AuthenticatedPrincipal } from '../../common/types/auth-context';
 import {
@@ -52,6 +54,8 @@ export class PaymentsService {
     private readonly merchantsService: MerchantsService,
     private readonly idempotencyService: PaymentIdempotencyService,
     private readonly providerRegistry: ProviderRegistryService,
+    private readonly ledgerAccountService: LedgerAccountService,
+    private readonly ledgerPostingService: LedgerPostingService,
     private readonly auditService: AuditService,
   ) {}
 
@@ -302,28 +306,17 @@ export class PaymentsService {
 
       if (providerResult.outcome === 'SUCCESS') {
         assertPaymentTransition(currentStatus, 'SUCCEEDED');
-
-        await tx.paymentAttempt.update({
-          where: { id: createdAttemptId },
-          data: {
-            status: 'SUCCEEDED',
-            providerRef: providerResult.providerRef,
-            isAmbiguous: false,
-            latencyMs,
-            responseMetadata: responseMeta,
-            completedAt,
-          },
-        });
-
-        return tx.payment.update({
-          where: { id: createdPaymentId },
-          data: {
-            status: 'SUCCEEDED',
-            successfulAttemptId: createdAttemptId,
-            providerRef: providerResult.providerRef,
-            version: { increment: 1 },
-          },
-          include: { attempts: { orderBy: { attemptNumber: 'asc' } } },
+        return this.commitPaymentCaptureInTx(tx, {
+          paymentId: createdPaymentId,
+          attemptId: createdAttemptId,
+          merchantId: ctx.merchantId,
+          orderId: input.orderId,
+          amountMinor: amountBigInt,
+          currency: input.currency,
+          providerRef: providerResult.providerRef,
+          latencyMs,
+          responseMeta,
+          corrId,
         });
       }
 
@@ -526,25 +519,15 @@ export class PaymentsService {
         }
 
         const resolvedRef = result.providerRef ?? expectedRef;
-        await tx.paymentAttempt.update({
-          where: { id: latestAttempt.id },
-          data: {
-            status: 'SUCCEEDED',
-            providerRef: resolvedRef,
-            isAmbiguous: false,
-            completedAt: new Date(),
-          },
-        });
-
-        return tx.payment.update({
-          where: { id: payment.id },
-          data: {
-            status: 'SUCCEEDED',
-            successfulAttemptId: latestAttempt.id,
-            providerRef: resolvedRef,
-            version: { increment: 1 },
-          },
-          include: { attempts: { orderBy: { attemptNumber: 'asc' } } },
+        return this.commitPaymentCaptureInTx(tx, {
+          paymentId: payment.id,
+          attemptId: latestAttempt.id,
+          merchantId: payment.merchantId,
+          orderId: payment.orderId,
+          amountMinor: payment.amountMinor,
+          currency: payment.currency,
+          providerRef: resolvedRef,
+          corrId,
         });
       }
 
@@ -729,6 +712,127 @@ export class PaymentsService {
         totalPages: Math.ceil(total / filter.limit),
       },
     };
+  }
+
+  /**
+   * Commits payment SUCCEEDED status, balanced double-entry ledger posting
+   * (DEBIT Payment Clearing / CREDIT Merchant Payable), and payment.succeeded
+   * OutboxEvent atomically inside ONE PostgreSQL transaction.
+   */
+  private async commitPaymentCaptureInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      paymentId: string;
+      attemptId: string;
+      merchantId: string;
+      orderId: string;
+      amountMinor: bigint;
+      currency: string;
+      providerRef: string | null;
+      latencyMs?: number;
+      responseMeta?: Prisma.InputJsonValue;
+      corrId: string;
+    },
+  ) {
+    const completedAt = new Date();
+
+    await tx.paymentAttempt.update({
+      where: { id: params.attemptId },
+      data: {
+        status: 'SUCCEEDED',
+        providerRef: params.providerRef,
+        isAmbiguous: false,
+        ...(params.latencyMs !== undefined ? { latencyMs: params.latencyMs } : {}),
+        ...(params.responseMeta !== undefined
+          ? { responseMetadata: params.responseMeta }
+          : {}),
+        completedAt,
+      },
+    });
+
+    const updatedPayment = await tx.payment.update({
+      where: { id: params.paymentId },
+      data: {
+        status: 'SUCCEEDED',
+        successfulAttemptId: params.attemptId,
+        providerRef: params.providerRef,
+        version: { increment: 1 },
+      },
+      include: { attempts: { orderBy: { attemptNumber: 'asc' } } },
+    });
+
+    const clearingAccount =
+      await this.ledgerAccountService.getOrCreateSystemClearingAccount(
+        tx,
+        params.currency,
+      );
+    const merchantPayableAccount =
+      await this.ledgerAccountService.getOrCreateMerchantPayableAccount(
+        tx,
+        params.merchantId,
+        params.currency,
+      );
+
+    const { transaction: ledgerTx, duplicate } =
+      await this.ledgerPostingService.postInTransaction(tx, {
+        merchantId: params.merchantId,
+        paymentId: params.paymentId,
+        transactionType: 'PAYMENT_CAPTURE',
+        reference: `payment_capture:${params.paymentId}`,
+        currency: params.currency,
+        description: `Payment capture for order ${params.orderId}`,
+        correlationId: params.corrId,
+        entries: [
+          {
+            ledgerAccountId: clearingAccount.id,
+            direction: 'DEBIT',
+            amountMinor: params.amountMinor,
+            description: `Clearing debit for payment ${params.paymentId}`,
+          },
+          {
+            ledgerAccountId: merchantPayableAccount.id,
+            direction: 'CREDIT',
+            amountMinor: params.amountMinor,
+            description: `Merchant payable credit for payment ${params.paymentId}`,
+          },
+        ],
+      });
+
+    if (duplicate) {
+      this.logLifecycle('payment.capture.duplicate_detected', {
+        paymentId: params.paymentId,
+        merchantId: params.merchantId,
+        ledgerTransactionId: ledgerTx.id,
+        correlationId: params.corrId,
+      });
+    } else {
+      await tx.outboxEvent.create({
+        data: {
+          merchantId: params.merchantId,
+          aggregateType: 'Payment',
+          aggregateId: params.paymentId,
+          eventType: 'payment.succeeded',
+          correlationId: params.corrId,
+          payload: {
+            paymentId: params.paymentId,
+            merchantId: params.merchantId,
+            ledgerTransactionId: ledgerTx.id,
+            amountMinor: Number(params.amountMinor),
+            currency: params.currency,
+            providerRef: params.providerRef,
+          },
+        },
+      });
+
+      this.logLifecycle('payment.capture.committed', {
+        paymentId: params.paymentId,
+        merchantId: params.merchantId,
+        ledgerTransactionId: ledgerTx.id,
+        correlationId: params.corrId,
+      });
+    }
+
+    return updatedPayment;
   }
 
   private logLifecycle(event: string, fields: Record<string, unknown>): void {
