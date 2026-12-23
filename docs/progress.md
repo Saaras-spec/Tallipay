@@ -102,3 +102,11 @@
   - Updated [outbox-kafka.md](file:///d:/PROJECTS/Tallipay/docs/architecture/outbox-kafka.md) and added `ADR-017` in [decisions.md](file:///d:/PROJECTS/Tallipay/docs/decisions.md).
   - Verified **8/8** `@tallipay/workers` tests, **24/24** DB integrity tests, **27/27** API tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
 
+## Phase 9 Summary (2026-12-23)
+- Added incremental Prisma migration `20261223080000_phase9_inbox_events` (`POISON` status, `aggregate_type`, `aggregate_id`, `merchant_id`, `schema_version`, `correlation_id`, `payload`, `attempt_count`, `created_at`, `updated_at`, indexes, and `chk_inbox_attempt_count_non_negative` preserving `UNIQUE (consumer_group, event_id)`).
+- Added `KafkaConsumerConfig` / `loadKafkaConsumerConfig` in `@tallipay/config`.
+- Implemented `KafkaJsConsumer` (`autoCommit: false`, `eachBatchAutoResolve: false`, manual partition offset commit after DB commit, rebalance/heartbeat/crash listeners, lag gauge, bounded shutdown) and runnable `apps/workers/src/inbox-consumer.worker.ts` (`start:inbox`).
+- Implemented `parseAndValidateInboxEnvelope`, `InboxService` (`ON CONFLICT DO NOTHING` + `FOR UPDATE` concurrency deduplication, bounded jittered retries, durable `POISON` classification), and typed `PaymentSucceededHandler` / `PaymentRefundedHandler` (non-financial `AuditLog` persistence).
+- Added [inbox-kafka.md](file:///d:/PROJECTS/Tallipay/docs/architecture/inbox-kafka.md), `ADR-018` in [decisions.md](file:///d:/PROJECTS/Tallipay/docs/decisions.md), and `start:inbox` instructions in [README.md](file:///d:/PROJECTS/Tallipay/README.md).
+- Verified **6/6** Phase 9 inbox consumer tests + **8/8** Phase 8 outbox tests (**14/14** `@tallipay/workers`), **24/24** DB integrity tests, **27/27** API tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
+

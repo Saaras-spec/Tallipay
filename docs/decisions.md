@@ -228,3 +228,18 @@ All significant architectural and engineering decisions for **Tallipay** are rec
 - **Alternatives Rejected**:
   - *Global single-worker serialization*: Sacrifices horizontal throughput for unrelated aggregates.
   - *Unbounded shutdown wait*: Risks hanging container termination if a Kafka broker call stalls indefinitely.
+
+---
+
+## ADR-018: Database-Backed Transactional Inbox & Manual Kafka Offset Commits
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 9)
+- **Context**: Phase 8 guarantees at-least-once Kafka delivery, meaning consumers will receive duplicate deliveries on restarts, rebalances, or crashes between DB commit and offset commit. Consumers also must separate transient failures from permanently invalid poison messages without duplicating Phase 6/7 financial ledger writes.
+- **Decision**:
+  - Extend `inbox_events` (`UNIQUE (consumer_group, event_id)`) with `POISON` status, `aggregate_type`, `aggregate_id`, `merchant_id`, `schema_version`, `correlation_id`, `payload`, `attempt_count`, and timestamps.
+  - Use `INSERT ... ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE` inside a single PostgreSQL transaction alongside downstream `AuditLog` writes.
+  - Disable KafkaJS `autoCommit` (`autoCommit: false`, `eachBatchAutoResolve: false`) and commit offsets strictly after DB commit (`PROCESSED`, `DUPLICATE`, or durably stored `POISON`), never on `FAILED`.
+  - Keep `PaymentSucceededHandler` and `PaymentRefundedHandler` non-financial (audit/validation only) so Phase 6/7 ledger postings are never duplicated.
+- **Alternatives Rejected**:
+  - *In-memory Set or Redis-only deduplication*: Fails across restarts and breaks atomicity with PostgreSQL state.
+  - *KafkaJS `autoCommit: true`*: Can advance offsets before PostgreSQL commits or during crashes, causing silent event loss.
