@@ -1102,4 +1102,155 @@ describe('Tallipay Phase 3 PostgreSQL Integrity Tests', () => {
       }),
     );
   });
+
+  // -------------------------------------------------------------------------
+  // 16. Phase 6 Hardening: Inactive account UPDATE & concurrent deactivation
+  // -------------------------------------------------------------------------
+  it('[DB-level] blocks INSERT and UPDATE of ledger_entry onto an inactive ledger_account', async () => {
+    const inactiveAcct = await prisma.ledgerAccount.create({
+      data: {
+        merchantId: SEED_IDS.MERCHANT_A,
+        code: `INACT_${uid().slice(0, 8)}`,
+        name: 'Inactive Target Account',
+        accountType: 'PAYABLE',
+        currency: 'INR',
+        isSystem: false,
+        isActive: false,
+      },
+    });
+    const payment = await createCapturedPayment({ amountMinor: 1000n });
+    const txId = uid();
+
+    // Direct INSERT onto inactive account -> rejected
+    await assert.rejects(() =>
+      prisma.$transaction(async (tx) => {
+        await tx.ledgerTransaction.create({
+          data: {
+            id: txId,
+            merchantId: SEED_IDS.MERCHANT_A,
+            paymentId: payment.paymentId,
+            transactionType: 'PAYMENT_CAPTURE',
+            status: 'DRAFT',
+            currency: 'INR',
+            reference: `payment_capture:${payment.paymentId}`,
+          },
+        });
+        await tx.ledgerEntry.create({
+          data: {
+            transactionId: txId,
+            accountId: inactiveAcct.id,
+            direction: 'CREDIT',
+            amountMinor: 1000n,
+            currency: 'INR',
+          },
+        });
+      }),
+    );
+
+    // INSERT onto active account in DRAFT, then UPDATE account_id -> inactiveAcct -> rejected
+    await assert.rejects(() =>
+      prisma.$transaction(async (tx) => {
+        const draftTxId = uid();
+        await tx.ledgerTransaction.create({
+          data: {
+            id: draftTxId,
+            merchantId: SEED_IDS.MERCHANT_A,
+            paymentId: payment.paymentId,
+            transactionType: 'PAYMENT_CAPTURE',
+            status: 'DRAFT',
+            currency: 'INR',
+            reference: `payment_capture:${payment.paymentId}`,
+          },
+        });
+        const entry = await tx.ledgerEntry.create({
+          data: {
+            transactionId: draftTxId,
+            accountId: SEED_IDS.MERCHANT_A_PAYABLE_INR,
+            direction: 'CREDIT',
+            amountMinor: 1000n,
+            currency: 'INR',
+          },
+        });
+        await tx.ledgerEntry.update({
+          where: { id: entry.id },
+          data: { accountId: inactiveAcct.id },
+        });
+      }),
+    );
+  });
+
+  it('[DB-level] serializes concurrent account deactivation vs ledger posting via FOR SHARE', async () => {
+    const targetAcct = await prisma.ledgerAccount.create({
+      data: {
+        merchantId: SEED_IDS.MERCHANT_A,
+        code: `CONC_${uid().slice(0, 8)}`,
+        name: 'Concurrent Deactivation Account',
+        accountType: 'PAYABLE',
+        currency: 'INR',
+        isSystem: false,
+        isActive: true,
+      },
+    });
+    const payment = await createCapturedPayment({ amountMinor: 2000n });
+
+    // TX 1 acquires exclusive row lock on targetAcct, sets is_active = false, holds briefly
+    const deactivateTx = prisma.$transaction(async (tx) => {
+      await tx.ledgerAccount.update({
+        where: { id: targetAcct.id },
+        data: { isActive: false },
+      });
+      await tx.$executeRaw`SELECT pg_sleep(0.15)`;
+    });
+
+    // TX 2 attempts to post an entry to targetAcct concurrently
+    const postTx = (async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      return prisma.$transaction(async (tx) => {
+        const txId = uid();
+        await tx.ledgerTransaction.create({
+          data: {
+            id: txId,
+            merchantId: SEED_IDS.MERCHANT_A,
+            paymentId: payment.paymentId,
+            transactionType: 'PAYMENT_CAPTURE',
+            status: 'DRAFT',
+            currency: 'INR',
+            reference: `payment_capture:${payment.paymentId}`,
+          },
+        });
+        await tx.ledgerEntry.createMany({
+          data: [
+            {
+              transactionId: txId,
+              accountId: SEED_IDS.SYS_CLEARING_INR,
+              direction: 'DEBIT',
+              amountMinor: 2000n,
+              currency: 'INR',
+            },
+            {
+              transactionId: txId,
+              accountId: targetAcct.id,
+              direction: 'CREDIT',
+              amountMinor: 2000n,
+              currency: 'INR',
+            },
+          ],
+        });
+        await tx.ledgerTransaction.update({
+          where: { id: txId },
+          data: { status: 'POSTED' },
+        });
+      });
+    })();
+
+    const [deactRes, postRes] = await Promise.allSettled([deactivateTx, postTx]);
+    assert.equal(deactRes.status, 'fulfilled');
+    assert.equal(postRes.status, 'rejected');
+
+    // Zero entries committed to the deactivated account
+    const entryCount = await prisma.ledgerEntry.count({
+      where: { accountId: targetAcct.id },
+    });
+    assert.equal(entryCount, 0);
+  });
 });
