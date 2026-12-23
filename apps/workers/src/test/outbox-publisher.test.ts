@@ -1,4 +1,4 @@
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { Kafka, logLevel } from 'kafkajs';
@@ -23,6 +23,7 @@ import {
   computeRetryDelayMs,
   OutboxPublisherService,
 } from '../outbox/outbox-publisher.service';
+import { OutboxWorkerRunner } from '../outbox-publisher.worker';
 import {
   MalformedOutboxEventError,
   REQUIRED_KAFKA_TOPICS,
@@ -126,7 +127,26 @@ describe('Tallipay Phase 8 Transactional Outbox Publisher & Kafka Tests', () => 
     // so Phase 8 assertions see a deterministic queue.
     await prisma.outboxEvent.updateMany({
       where: { status: { in: ['PENDING', 'FAILED', 'PROCESSING'] } },
-      data: { status: 'PUBLISHED', publishedAt: new Date(), claimedBy: null, leaseExpiresAt: null },
+      data: {
+        status: 'PUBLISHED',
+        publishedAt: new Date(),
+        claimedBy: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+      },
+    });
+  });
+
+  beforeEach(async () => {
+    await prisma.outboxEvent.updateMany({
+      where: { status: { in: ['PENDING', 'FAILED', 'PROCESSING'] } },
+      data: {
+        status: 'PUBLISHED',
+        publishedAt: new Date(),
+        claimedBy: null,
+        leaseToken: null,
+        leaseExpiresAt: null,
+      },
     });
   });
 
@@ -475,5 +495,271 @@ describe('Tallipay Phase 8 Transactional Outbox Publisher & Kafka Tests', () => 
       2,
     );
     assert.equal(msgs.length, 2);
+  });
+
+  // -------------------------------------------------------------------------
+  // 6. Phase 8 Hardening: Stale Worker Lease-Token Protection & DLQ Integrity
+  // -------------------------------------------------------------------------
+  it('prevents a stale worker from overwriting a newer worker state (PUBLISHED, FAILED, or DLQ)', async () => {
+    const aggId = uid();
+    const payload = { paymentId: aggId, amountMinor: 12345, currency: 'INR' };
+    const evt = await prisma.outboxEvent.create({
+      data: {
+        aggregateType: 'Payment',
+        aggregateId: aggId,
+        eventType: 'payment.succeeded',
+        correlationId: `corr_stale_${uid()}`,
+        payload,
+      },
+    });
+
+    // Worker A claims the event
+    const workerA = new OutboxPublisherService(
+      prisma,
+      producer,
+      { ...DEFAULT_WORKER_CFG, leaseMs: 100 },
+      logger,
+      metrics,
+      'worker-A',
+    );
+    const claimedByA = await workerA.claimBatch();
+    assert.equal(claimedByA.length, 1);
+    const staleTokenA = claimedByA[0]!.lease_token;
+
+    // A's lease expires
+    await prisma.outboxEvent.update({
+      where: { id: evt.id },
+      data: { leaseExpiresAt: new Date(Date.now() - 1000) },
+    });
+
+    // Worker B reclaims the event and moves it to DLQ via failing publisher
+    const failPubB: EventPublisher = {
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      ensureTopics: async () => undefined,
+      isConnected: () => false,
+      publish: async () => {
+        throw new Error('BROKER_DOWN_FOR_B');
+      },
+    };
+    const workerB = new OutboxPublisherService(
+      prisma,
+      failPubB,
+      { ...DEFAULT_WORKER_CFG, maxRetries: 1 },
+      logger,
+      metrics,
+      'worker-B',
+    );
+    const resB = await workerB.runOnce();
+    assert.equal(resB.dlq, 1);
+    assert.notEqual(staleTokenA, '');
+
+    const dlqRow = await prisma.outboxEvent.findUniqueOrThrow({ where: { id: evt.id } });
+    assert.equal(dlqRow.status, 'DLQ');
+    assert.equal(dlqRow.attemptCount, 1);
+    assert.ok(dlqRow.failedAt !== null);
+    assert.ok(dlqRow.lastError?.includes('BROKER_DOWN_FOR_B'));
+    assert.deepEqual(dlqRow.payload, payload);
+
+    // Worker A finishes late and tries to mark the event PUBLISHED with its stale lease_token
+    const lateResA = await workerA.publishClaimedBatch(claimedByA);
+    assert.equal(lateResA.staleIgnored, 1);
+    assert.equal(lateResA.published, 0);
+    assert.ok(metrics.getCounter('tallipay_outbox_stale_worker_ignored_total') >= 1);
+
+    // DLQ state from Worker B is completely preserved!
+    const afterStaleA = await prisma.outboxEvent.findUniqueOrThrow({ where: { id: evt.id } });
+    assert.equal(afterStaleA.status, 'DLQ');
+    assert.equal(afterStaleA.publishedAt, null);
+    assert.equal(afterStaleA.lastError, dlqRow.lastError);
+  });
+
+  // -------------------------------------------------------------------------
+  // 7. Phase 8 Hardening: Per-Aggregate FIFO Ordering Across Concurrent Workers
+  // -------------------------------------------------------------------------
+  it('enforces strict per-aggregate FIFO ordering while allowing parallel unrelated aggregates', async () => {
+    const aggSame = uid();
+    const aggOther = uid();
+
+    const e1 = await prisma.outboxEvent.create({
+      data: {
+        aggregateType: 'Payment',
+        aggregateId: aggSame,
+        eventType: 'payment.succeeded',
+        correlationId: `corr_ord_1_${uid()}`,
+        payload: { seq: 1 },
+        createdAt: new Date(Date.now() - 2000),
+      },
+    });
+    const e2 = await prisma.outboxEvent.create({
+      data: {
+        aggregateType: 'Payment',
+        aggregateId: aggSame,
+        eventType: 'payment.refunded',
+        correlationId: `corr_ord_2_${uid()}`,
+        payload: { seq: 2 },
+        createdAt: new Date(Date.now() - 1000),
+      },
+    });
+    const eOther = await prisma.outboxEvent.create({
+      data: {
+        aggregateType: 'Payment',
+        aggregateId: aggOther,
+        eventType: 'payment.succeeded',
+        correlationId: `corr_ord_3_${uid()}`,
+        payload: { seq: 1 },
+        createdAt: new Date(Date.now() - 500),
+      },
+    });
+
+    const w1 = new OutboxPublisherService(
+      prisma,
+      producer,
+      { ...DEFAULT_WORKER_CFG, batchSize: 10 },
+      logger,
+      metrics,
+      'ord-w1',
+    );
+    const w2 = new OutboxPublisherService(
+      prisma,
+      producer,
+      { ...DEFAULT_WORKER_CFG, batchSize: 10 },
+      logger,
+      metrics,
+      'ord-w2',
+    );
+
+    // Worker 1 claims head-of-line events (e1 and eOther), leaving e2 blocked behind e1
+    const c1 = await w1.claimBatch();
+    const c1Ids = new Set(c1.map((r) => r.id));
+    assert.equal(c1Ids.has(e1.id), true);
+    assert.equal(c1Ids.has(eOther.id), true);
+    assert.equal(c1Ids.has(e2.id), false);
+
+    // Concurrent Worker 2 MUST NOT claim e2 while e1 is still PROCESSING!
+    const c2 = await w2.claimBatch();
+    assert.equal(c2.some((r) => r.id === e2.id), false);
+
+    // Worker 1 publishes e1 and eOther -> e2 is now unlocked for Worker 2
+    await w1.publishClaimedBatch(c1);
+    const res2 = await w2.runOnce();
+    assert.ok(res2.published >= 1);
+
+    const savedE2 = await prisma.outboxEvent.findUniqueOrThrow({ where: { id: e2.id } });
+    assert.equal(savedE2.status, 'PUBLISHED');
+  });
+
+  // -------------------------------------------------------------------------
+  // 8. Phase 8 Hardening: Graceful Shutdown (In-Flight Completion & Bounded Timeout)
+  // -------------------------------------------------------------------------
+  it('completes in-flight publish on graceful shutdown and enforces bounded shutdown timeout', async () => {
+    let publishCompleted = false;
+    let kafkaDisconnected = false;
+    let dbDisconnected = false;
+
+    const slowPublisher: EventPublisher = {
+      connect: async () => undefined,
+      disconnect: async () => {
+        kafkaDisconnected = true;
+      },
+      ensureTopics: async () => undefined,
+      isConnected: () => true,
+      publish: async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        publishCompleted = true;
+      },
+    };
+
+    const agg = uid();
+    const evt = await prisma.outboxEvent.create({
+      data: {
+        aggregateType: 'Payment',
+        aggregateId: agg,
+        eventType: 'payment.succeeded',
+        correlationId: `corr_shut_${uid()}`,
+        payload: { paymentId: agg },
+      },
+    });
+
+    const svc = new OutboxPublisherService(
+      prisma,
+      slowPublisher,
+      DEFAULT_WORKER_CFG,
+      logger,
+      metrics,
+      'shutdown-worker',
+    );
+    const runner = new OutboxWorkerRunner(
+      svc,
+      slowPublisher,
+      async () => {
+        dbDisconnected = true;
+      },
+      logger,
+      20,
+      2000,
+    );
+
+    const startPromise = runner.start();
+    // Let the first sweep enter slowPublisher.publish()
+    await new Promise((r) => setTimeout(r, 25));
+    const stopRes = await runner.stop('SIGTERM');
+    await startPromise;
+
+    assert.equal(stopRes.timedOut, false);
+    assert.equal(runner.isStopping(), true);
+    assert.equal(publishCompleted, true);
+    assert.equal(kafkaDisconnected, true);
+    assert.equal(dbDisconnected, true);
+
+    const saved = await prisma.outboxEvent.findUniqueOrThrow({ where: { id: evt.id } });
+    assert.equal(saved.status, 'PUBLISHED');
+
+    // Bounded timeout test: stuck publish forces clean shutdown after timeout
+    let timeoutKafkaDisc = false;
+    let timeoutDbDisc = false;
+    const stuckPublisher: EventPublisher = {
+      connect: async () => undefined,
+      disconnect: async () => {
+        timeoutKafkaDisc = true;
+      },
+      ensureTopics: async () => undefined,
+      isConnected: () => true,
+      publish: () => new Promise(() => undefined), // never resolves
+    };
+    const agg2 = uid();
+    await prisma.outboxEvent.create({
+      data: {
+        aggregateType: 'Payment',
+        aggregateId: agg2,
+        eventType: 'payment.succeeded',
+        correlationId: `corr_shut_to_${uid()}`,
+        payload: { paymentId: agg2 },
+      },
+    });
+    const svc2 = new OutboxPublisherService(
+      prisma,
+      stuckPublisher,
+      DEFAULT_WORKER_CFG,
+      logger,
+      metrics,
+      'timeout-worker',
+    );
+    const runner2 = new OutboxWorkerRunner(
+      svc2,
+      stuckPublisher,
+      async () => {
+        timeoutDbDisc = true;
+      },
+      logger,
+      20,
+      60,
+    );
+    void runner2.start();
+    await new Promise((r) => setTimeout(r, 25));
+    const stopTimeoutRes = await runner2.stop('SIGINT');
+    assert.equal(stopTimeoutRes.timedOut, true);
+    assert.equal(timeoutKafkaDisc, true);
+    assert.equal(timeoutDbDisc, true);
   });
 });
