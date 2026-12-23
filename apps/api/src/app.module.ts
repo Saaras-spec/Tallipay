@@ -10,8 +10,10 @@ import { HealthController } from './health/health.controller';
 import { ApiKeysModule } from './modules/api-keys/api-keys.module';
 import { AuditModule } from './modules/audit/audit.module';
 import { AuthModule } from './modules/auth/auth.module';
+import { LedgerModule } from './modules/ledger/ledger.module';
 import { MerchantsModule } from './modules/merchants/merchants.module';
 import { PaymentsModule } from './modules/payments/payments.module';
+import { RefundsModule } from './modules/refunds/refunds.module';
 import { UsersModule } from './modules/users/users.module';
 
 @Module({
@@ -30,7 +32,9 @@ import { UsersModule } from './modules/users/users.module';
     // Register ApiKeysModule before MerchantsModule so /merchants/api-keys matches before /merchants/:id
     ApiKeysModule,
     MerchantsModule,
+    LedgerModule,
     PaymentsModule,
+    RefundsModule,
   ],
   controllers: [HealthController],
   providers: [
