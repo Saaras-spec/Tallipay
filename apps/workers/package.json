@@ -4,10 +4,12 @@
   "private": true,
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "dev": "node -e \"console.log('@tallipay/workers scaffolded in Phase 9')\"",
+    "dev": "node dist/outbox-publisher.worker.js",
+    "start:outbox": "node dist/outbox-publisher.worker.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "node -e \"console.log('@tallipay/workers lint ok')\"",
-    "test": "node -e \"console.log('@tallipay/workers no unit tests yet')\"",
+    "test": "node --test dist/test/outbox-publisher.test.js",
+    "test:integration": "node --test dist/test/outbox-publisher.test.js",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
@@ -15,10 +17,12 @@
     "@tallipay/database": "*",
     "@tallipay/logger": "*",
     "@tallipay/observability": "*",
-    "@tallipay/shared": "*"
+    "@tallipay/shared": "*",
+    "kafkajs": "^2.2.4"
   },
   "devDependencies": {
     "@tallipay/typescript-config": "*",
+    "@types/node": "^22.15.0",
     "typescript": "^5.8.3"
   }
 }
