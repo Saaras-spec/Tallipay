@@ -1,0 +1,742 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  CUSTOMER
+  MERCHANT
+  ADMIN
+
+  @@map("user_role")
+}
+
+enum MerchantStatus {
+  PENDING_REVIEW
+  ACTIVE
+  SUSPENDED
+  REJECTED
+
+  @@map("merchant_status")
+}
+
+enum MerchantUserRole {
+  OWNER
+  DEVELOPER
+  VIEWER
+
+  @@map("merchant_user_role")
+}
+
+enum PaymentStatus {
+  CREATED
+  PENDING
+  PROCESSING
+  AUTHORIZED
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  EXPIRED
+  UNKNOWN
+  REFUND_PENDING
+  PARTIALLY_REFUNDED
+  REFUNDED
+
+  @@map("payment_status")
+}
+
+enum PaymentAttemptStatus {
+  PENDING
+  PROCESSING
+  AUTHORIZED
+  SUCCEEDED
+  FAILED
+  UNKNOWN
+
+  @@map("payment_attempt_status")
+}
+
+enum RefundStatus {
+  PENDING
+  PROCESSING
+  SUCCEEDED
+  FAILED
+  UNKNOWN
+
+  @@map("refund_status")
+}
+
+enum IdempotencyStatus {
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+
+  @@map("idempotency_status")
+}
+
+enum LedgerAccountType {
+  ASSET
+  LIABILITY
+  REVENUE
+  EXPENSE
+  CLEARING
+  PAYABLE
+
+  @@map("ledger_account_type")
+}
+
+enum LedgerTransactionType {
+  PAYMENT_CAPTURE
+  PROVIDER_FEE
+  REFUND
+  REVERSAL
+  MANUAL_ADJUSTMENT
+
+  @@map("ledger_transaction_type")
+}
+
+enum LedgerTransactionStatus {
+  DRAFT
+  POSTED
+
+  @@map("ledger_transaction_status")
+}
+
+enum LedgerEntryDirection {
+  DEBIT
+  CREDIT
+
+  @@map("ledger_entry_direction")
+}
+
+enum OutboxStatus {
+  PENDING
+  PUBLISHED
+  FAILED
+  DLQ
+
+  @@map("outbox_status")
+}
+
+enum InboxStatus {
+  PROCESSING
+  PROCESSED
+  FAILED
+
+  @@map("inbox_status")
+}
+
+enum ProviderEventStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+
+  @@map("provider_event_status")
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  DELIVERED
+  FAILED
+  DLQ
+
+  @@map("webhook_delivery_status")
+}
+
+enum ReconciliationRunStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+
+  @@map("reconciliation_run_status")
+}
+
+enum ReconciliationMismatchType {
+  MISSING_PAYMENT
+  AMOUNT_MISMATCH
+  STATUS_MISMATCH
+  DUPLICATE_PROVIDER_REF
+  MISSING_LEDGER_POSTING
+  LEDGER_IMBALANCE
+  REFUND_MISMATCH
+
+  @@map("reconciliation_mismatch_type")
+}
+
+enum InvestigationStatus {
+  OPEN
+  INVESTIGATING
+  RESOLVED
+  DISMISSED
+
+  @@map("investigation_status")
+}
+
+enum FraudDecision {
+  ALLOW
+  FLAG
+  SKIPPED
+
+  @@map("fraud_decision")
+}
+
+enum FraudAlertStatus {
+  OPEN
+  REVIEWED
+  CONFIRMED_FRAUD
+  FALSE_POSITIVE
+
+  @@map("fraud_alert_status")
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+
+  @@map("notification_status")
+}
+
+// ---------------------------------------------------------------------------
+// Identity & Multi-Tenancy
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  role         UserRole @default(CUSTOMER)
+  isActive     Boolean  @default(true) @map("is_active")
+  tokenVersion Int      @default(0) @map("token_version")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  memberships   MerchantUser[]
+  refreshTokens RefreshToken[]
+  auditLogs     AuditLog[]     @relation("AuditActor")
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  familyId          String    @map("family_id") @db.Uuid
+  tokenHash         String    @unique @map("token_hash")
+  replacedByTokenId String?   @map("replaced_by_token_id") @db.Uuid
+  expiresAt         DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt         DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokedReason     String?   @map("revoked_reason")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([familyId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+model Merchant {
+  id              String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name            String
+  slug            String         @unique
+  contactEmail    String?        @map("contact_email")
+  status          MerchantStatus @default(PENDING_REVIEW)
+  defaultCurrency String         @default("INR") @map("default_currency")
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  members               MerchantUser[]
+  apiKeys               ApiKey[]
+  payments              Payment[]
+  paymentAttempts       PaymentAttempt[]
+  refunds               Refund[]
+  idempotencyKeys       IdempotencyKey[]
+  ledgerAccounts        LedgerAccount[]
+  ledgerTransactions    LedgerTransaction[]
+  webhookEndpoints      WebhookEndpoint[]
+  webhookDeliveries     WebhookDelivery[]
+  reconciliationRecords ReconciliationRecord[]
+  fraudAlerts           FraudAlert[]
+  notifications         Notification[]
+  outboxEvents          OutboxEvent[]
+  auditLogs             AuditLog[]
+
+  @@map("merchants")
+}
+
+model MerchantUser {
+  id         String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId String           @map("merchant_id") @db.Uuid
+  userId     String           @map("user_id") @db.Uuid
+  role       MerchantUserRole @default(VIEWER)
+  createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([merchantId, userId])
+  @@index([userId])
+  @@map("merchant_users")
+}
+
+model ApiKey {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId String    @map("merchant_id") @db.Uuid
+  name       String
+  keyPrefix  String    @unique @map("key_prefix")
+  keyHash    String    @unique @map("key_hash")
+  scopes     String[]
+  expiresAt  DateTime? @map("expires_at") @db.Timestamptz(6)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@unique([id, merchantId])
+  @@index([merchantId])
+  @@map("api_keys")
+}
+
+// ---------------------------------------------------------------------------
+// Payment Providers & Events
+// ---------------------------------------------------------------------------
+
+model PaymentProvider {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code                String   @unique
+  name                String
+  isEnabled           Boolean  @default(true) @map("is_enabled")
+  supportedCurrencies String[] @map("supported_currencies")
+  priority            Int      @default(100)
+  minAmountMinor      BigInt   @default(1) @map("min_amount_minor")
+  maxAmountMinor      BigInt?  @map("max_amount_minor")
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  payments       Payment[]
+  attempts       PaymentAttempt[]
+  refunds        Refund[]
+  providerEvents ProviderEvent[]
+
+  @@map("payment_providers")
+}
+
+model ProviderEvent {
+  id                String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  providerId        String              @map("provider_id") @db.Uuid
+  providerEventId   String              @map("provider_event_id")
+  eventType         String              @map("event_type")
+  payload           Json
+  signatureVerified Boolean             @default(false) @map("signature_verified")
+  processingStatus  ProviderEventStatus @default(RECEIVED) @map("processing_status")
+  errorMessage      String?             @map("error_message")
+  receivedAt        DateTime            @default(now()) @map("received_at") @db.Timestamptz(6)
+  processedAt       DateTime?           @map("processed_at") @db.Timestamptz(6)
+
+  provider PaymentProvider @relation(fields: [providerId], references: [id], onDelete: Restrict)
+
+  @@unique([providerId, providerEventId])
+  @@index([processingStatus, receivedAt])
+  @@map("provider_events")
+}
+
+// ---------------------------------------------------------------------------
+// Payments, Attempts & Refunds
+// ---------------------------------------------------------------------------
+
+model Payment {
+  id                  String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId          String        @map("merchant_id") @db.Uuid
+  orderId             String        @map("order_id")
+  amountMinor         BigInt        @map("amount_minor")
+  currency            String
+  status              PaymentStatus @default(CREATED)
+  providerId          String?       @map("provider_id") @db.Uuid
+  successfulAttemptId String?       @map("successful_attempt_id") @db.Uuid
+  providerRef         String?       @map("provider_ref")
+  refundedMinor       BigInt        @default(0) @map("refunded_minor")
+  correlationId       String        @map("correlation_id")
+  version             Int           @default(1)
+  fraudCheckStatus    String        @default("PENDING") @map("fraud_check_status")
+  description         String?
+  customerEmail       String?       @map("customer_email")
+  customerRef         String?       @map("customer_ref")
+  idempotencyKey      String?       @map("idempotency_key")
+  metadata            Json?
+  expiresAt           DateTime?     @map("expires_at") @db.Timestamptz(6)
+  createdAt           DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  merchant              Merchant               @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  provider              PaymentProvider?       @relation(fields: [providerId], references: [id], onDelete: Restrict)
+  attempts              PaymentAttempt[]
+  refunds               Refund[]
+  fraudAlerts           FraudAlert[]
+  ledgerTransactions    LedgerTransaction[]
+  reconciliationRecords ReconciliationRecord[]
+
+  // Composite unique key enabling strict multi-tenant composite FKs in custom SQL
+  @@unique([id, merchantId])
+  @@index([merchantId, status, createdAt(sort: Desc)])
+  @@index([correlationId])
+  @@map("payments")
+}
+
+model PaymentAttempt {
+  id            String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  paymentId     String               @map("payment_id") @db.Uuid
+  merchantId    String               @map("merchant_id") @db.Uuid
+  providerId    String               @map("provider_id") @db.Uuid
+  attemptNumber Int                  @map("attempt_number")
+  status        PaymentAttemptStatus @default(PENDING)
+  providerRef   String?              @map("provider_ref")
+  errorCode     String?              @map("error_code")
+  errorMessage  String?              @map("error_message")
+  latencyMs        Int?                 @map("latency_ms")
+  isAmbiguous      Boolean              @default(false) @map("is_ambiguous")
+  requestMetadata  Json?                @map("request_metadata")
+  responseMetadata Json?                @map("response_metadata")
+  startedAt        DateTime             @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt      DateTime?            @map("completed_at") @db.Timestamptz(6)
+  createdAt        DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime             @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  payment  Payment         @relation(fields: [paymentId, merchantId], references: [id, merchantId], onDelete: Restrict)
+  merchant Merchant        @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  provider PaymentProvider @relation(fields: [providerId], references: [id], onDelete: Restrict)
+
+  @@unique([paymentId, attemptNumber])
+  // Supports winning-provider composite FK from payments in custom SQL
+  @@unique([id, paymentId, merchantId, providerId, providerRef])
+  @@index([merchantId, createdAt(sort: Desc)])
+  @@map("payment_attempts")
+}
+
+model Refund {
+  id                String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  paymentId         String       @map("payment_id") @db.Uuid
+  merchantId        String       @map("merchant_id") @db.Uuid
+  providerId        String       @map("provider_id") @db.Uuid
+  amountMinor       BigInt       @map("amount_minor")
+  currency          String
+  status            RefundStatus @default(PENDING)
+  idempotencyKey    String       @map("idempotency_key")
+  providerRefundRef String?      @map("provider_refund_ref")
+  reason            String?
+  isAmbiguous       Boolean      @default(false) @map("is_ambiguous")
+  errorCode         String?      @map("error_code")
+  errorMessage      String?      @map("error_message")
+  correlationId     String       @map("correlation_id")
+  createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  payment            Payment             @relation(fields: [paymentId, merchantId], references: [id, merchantId], onDelete: Restrict)
+  merchant           Merchant            @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  provider           PaymentProvider     @relation(fields: [providerId], references: [id], onDelete: Restrict)
+  ledgerTransactions LedgerTransaction[]
+
+  @@unique([id, merchantId])
+  @@unique([merchantId, idempotencyKey])
+  @@index([paymentId, status])
+  @@index([correlationId])
+  @@map("refunds")
+}
+
+// ---------------------------------------------------------------------------
+// Idempotency
+// ---------------------------------------------------------------------------
+
+model IdempotencyKey {
+  id           String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId   String            @map("merchant_id") @db.Uuid
+  operation    String
+  key          String
+  requestHash  String            @map("request_hash")
+  status       IdempotencyStatus @default(IN_PROGRESS)
+  resourceId   String?           @map("resource_id") @db.Uuid
+  responseCode Int?              @map("response_code")
+  responseBody Json?             @map("response_body")
+  expiresAt    DateTime          @map("expires_at") @db.Timestamptz(6)
+  createdAt    DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@unique([merchantId, operation, key])
+  @@index([expiresAt])
+  @@map("idempotency_keys")
+}
+
+// ---------------------------------------------------------------------------
+// Double-Entry Ledger
+// ---------------------------------------------------------------------------
+
+model LedgerAccount {
+  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId  String?           @map("merchant_id") @db.Uuid
+  code        String
+  name        String
+  accountType LedgerAccountType @map("account_type")
+  currency    String
+  isSystem    Boolean           @default(false) @map("is_system")
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant?     @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  entries  LedgerEntry[]
+
+  @@index([merchantId, currency])
+  @@map("ledger_accounts")
+}
+
+model LedgerTransaction {
+  id              String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId      String                  @map("merchant_id") @db.Uuid
+  paymentId       String?                 @map("payment_id") @db.Uuid
+  refundId        String?                 @map("refund_id") @db.Uuid
+  transactionType LedgerTransactionType   @map("transaction_type")
+  status          LedgerTransactionStatus @default(DRAFT)
+  currency        String
+  reference       String                  @unique
+  description     String?
+  reversalOfId    String?                 @map("reversal_of_id") @db.Uuid
+  correlationId   String?                 @map("correlation_id")
+  postedAt        DateTime?               @map("posted_at") @db.Timestamptz(6)
+  createdAt       DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant      @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  payment  Payment?      @relation(fields: [paymentId, merchantId], references: [id, merchantId], onDelete: Restrict)
+  refund   Refund?       @relation(fields: [refundId, merchantId], references: [id, merchantId], onDelete: Restrict)
+  entries  LedgerEntry[]
+
+  // Composite unique keys enabling reversal & tenant FK checks in custom SQL
+  @@unique([id, merchantId])
+  @@unique([id, merchantId, currency])
+  @@index([merchantId, createdAt(sort: Desc)])
+  @@index([paymentId])
+  @@index([refundId])
+  @@map("ledger_transactions")
+}
+
+model LedgerEntry {
+  id            String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  transactionId String               @map("transaction_id") @db.Uuid
+  accountId     String               @map("account_id") @db.Uuid
+  direction     LedgerEntryDirection
+  amountMinor   BigInt               @map("amount_minor")
+  currency      String
+  createdAt     DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  transaction LedgerTransaction @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  account     LedgerAccount     @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  @@index([transactionId])
+  @@index([accountId, createdAt(sort: Desc)])
+  @@map("ledger_entries")
+}
+
+// ---------------------------------------------------------------------------
+// Transactional Outbox & Inbox
+// ---------------------------------------------------------------------------
+
+model OutboxEvent {
+  id            String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId    String?      @map("merchant_id") @db.Uuid
+  aggregateType String       @map("aggregate_type")
+  aggregateId   String       @map("aggregate_id") @db.Uuid
+  eventType     String       @map("event_type")
+  schemaVersion Int          @default(1) @map("schema_version")
+  correlationId String       @map("correlation_id")
+  payload       Json
+  status        OutboxStatus @default(PENDING)
+  attemptCount  Int          @default(0) @map("attempt_count")
+  lastError     String?      @map("last_error")
+  nextRetryAt   DateTime?    @map("next_retry_at") @db.Timestamptz(6)
+  publishedAt   DateTime?    @map("published_at") @db.Timestamptz(6)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant          Merchant?         @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  webhookDeliveries WebhookDelivery[]
+
+  // Composite unique key enabling merchant-scoped FK from webhook_deliveries.
+  // Because merchant_id is nullable here and NOT NULL on webhook_deliveries,
+  // cross-merchant AND system-wide (NULL) events are both rejected by PostgreSQL.
+  @@unique([id, merchantId])
+  @@index([merchantId, createdAt(sort: Desc)])
+  @@index([aggregateType, aggregateId])
+  @@index([correlationId])
+  @@map("outbox_events")
+}
+
+model InboxEvent {
+  id            String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  consumerGroup String      @map("consumer_group")
+  eventId       String      @map("event_id")
+  eventType     String      @map("event_type")
+  status        InboxStatus @default(PROCESSING)
+  lastError     String?     @map("last_error")
+  receivedAt    DateTime    @default(now()) @map("received_at") @db.Timestamptz(6)
+  processedAt   DateTime?   @map("processed_at") @db.Timestamptz(6)
+
+  @@unique([consumerGroup, eventId])
+  @@map("inbox_events")
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing Webhooks
+// ---------------------------------------------------------------------------
+
+model WebhookEndpoint {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId       String   @map("merchant_id") @db.Uuid
+  url              String
+  secretEncrypted  String   @map("secret_encrypted")
+  secretVersion    Int      @default(1) @map("secret_version")
+  subscribedEvents String[] @map("subscribed_events")
+  isActive         Boolean  @default(true) @map("is_active")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  merchant   Merchant          @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  deliveries WebhookDelivery[]
+
+  @@unique([id, merchantId])
+  @@index([merchantId, isActive])
+  @@map("webhook_endpoints")
+}
+
+model WebhookDelivery {
+  id             String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  endpointId     String                @map("endpoint_id") @db.Uuid
+  merchantId     String                @map("merchant_id") @db.Uuid
+  outboxEventId  String                @map("outbox_event_id") @db.Uuid
+  eventType      String                @map("event_type")
+  status         WebhookDeliveryStatus @default(PENDING)
+  attemptCount   Int                   @default(0) @map("attempt_count")
+  lastHttpStatus Int?                  @map("last_http_status")
+  lastError      String?               @map("last_error")
+  nextRetryAt    DateTime?             @map("next_retry_at") @db.Timestamptz(6)
+  deliveredAt    DateTime?             @map("delivered_at") @db.Timestamptz(6)
+  createdAt      DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime              @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  endpoint    WebhookEndpoint @relation(fields: [endpointId, merchantId], references: [id, merchantId], onDelete: Cascade)
+  merchant    Merchant        @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  outboxEvent OutboxEvent     @relation(fields: [outboxEventId, merchantId], references: [id, merchantId], onDelete: Restrict)
+
+  @@unique([endpointId, outboxEventId])
+  @@index([merchantId, createdAt(sort: Desc)])
+  @@map("webhook_deliveries")
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliation, Fraud, Notifications & Audit
+// ---------------------------------------------------------------------------
+
+model ReconciliationRun {
+  id               String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  windowStart      DateTime                @map("window_start") @db.Timestamptz(6)
+  windowEnd        DateTime                @map("window_end") @db.Timestamptz(6)
+  status           ReconciliationRunStatus @default(RUNNING)
+  totalChecked     Int                     @default(0) @map("total_checked")
+  discrepancyCount Int                     @default(0) @map("discrepancy_count")
+  errorMessage     String?                 @map("error_message")
+  startedAt        DateTime                @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt      DateTime?               @map("completed_at") @db.Timestamptz(6)
+
+  records ReconciliationRecord[]
+
+  @@map("reconciliation_runs")
+}
+
+model ReconciliationRecord {
+  id                  String                     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  runId               String                     @map("run_id") @db.Uuid
+  merchantId          String                     @map("merchant_id") @db.Uuid
+  paymentId           String?                    @map("payment_id") @db.Uuid
+  mismatchType        ReconciliationMismatchType @map("mismatch_type")
+  expectedValue       Json?                      @map("expected_value")
+  actualValue         Json?                      @map("actual_value")
+  investigationStatus InvestigationStatus        @default(OPEN) @map("investigation_status")
+  notes               String?
+  detectedAt          DateTime                   @default(now()) @map("detected_at") @db.Timestamptz(6)
+  resolvedAt          DateTime?                  @map("resolved_at") @db.Timestamptz(6)
+
+  run      ReconciliationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  merchant Merchant          @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  payment  Payment?          @relation(fields: [paymentId, merchantId], references: [id, merchantId], onDelete: Restrict)
+
+  @@index([runId])
+  @@index([merchantId, investigationStatus])
+  @@map("reconciliation_records")
+}
+
+model FraudAlert {
+  id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId     String           @map("merchant_id") @db.Uuid
+  paymentId      String           @map("payment_id") @db.Uuid
+  stage          String
+  riskScore      Int              @map("risk_score")
+  decision       FraudDecision
+  triggeredRules Json?            @map("triggered_rules")
+  modelVersion   String?          @map("model_version")
+  status         FraudAlertStatus @default(OPEN)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  payment  Payment  @relation(fields: [paymentId, merchantId], references: [id, merchantId], onDelete: Restrict)
+
+  @@index([merchantId, status, createdAt(sort: Desc)])
+  @@index([paymentId])
+  @@map("fraud_alerts")
+}
+
+model Notification {
+  id        String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId String?           @map("merchant_id") @db.Uuid
+  channel   String
+  recipient String
+  template  String
+  status    NotificationStatus @default(PENDING)
+  payload   Json
+  lastError String?            @map("last_error")
+  sentAt    DateTime?          @map("sent_at") @db.Timestamptz(6)
+  createdAt DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant? @relation(fields: [merchantId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@map("notifications")
+}
+
+model AuditLog {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  merchantId    String?  @map("merchant_id") @db.Uuid
+  actorUserId   String?  @map("actor_user_id") @db.Uuid
+  action        String
+  entityType    String   @map("entity_type")
+  entityId      String?  @map("entity_id") @db.Uuid
+  correlationId String?  @map("correlation_id")
+  metadata      Json?
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  merchant Merchant? @relation(fields: [merchantId], references: [id], onDelete: Restrict)
+  actor    User?     @relation("AuditActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([merchantId, createdAt(sort: Desc)])
+  @@index([entityType, entityId])
+  @@index([correlationId])
+  @@map("audit_logs")
+}
