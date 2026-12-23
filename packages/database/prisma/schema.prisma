@@ -132,6 +132,7 @@ enum InboxStatus {
   PROCESSING
   PROCESSED
   FAILED
+  POISON
 
   @@map("inbox_status")
 }
@@ -594,12 +595,24 @@ model InboxEvent {
   consumerGroup String      @map("consumer_group")
   eventId       String      @map("event_id")
   eventType     String      @map("event_type")
+  aggregateType String?     @map("aggregate_type")
+  aggregateId   String?     @map("aggregate_id")
+  merchantId    String?     @map("merchant_id") @db.Uuid
+  schemaVersion Int?        @map("schema_version")
+  correlationId String?     @map("correlation_id")
+  payload       Json?
   status        InboxStatus @default(PROCESSING)
+  attemptCount  Int         @default(0) @map("attempt_count")
   lastError     String?     @map("last_error")
   receivedAt    DateTime    @default(now()) @map("received_at") @db.Timestamptz(6)
   processedAt   DateTime?   @map("processed_at") @db.Timestamptz(6)
+  createdAt     DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   @@unique([consumerGroup, eventId])
+  @@index([consumerGroup, status])
+  @@index([aggregateType, aggregateId])
+  @@index([merchantId])
   @@map("inbox_events")
 }
 
