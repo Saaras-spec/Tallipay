@@ -1,0 +1,6 @@
+{
+  "name": "@tallipay/eslint-config",
+  "version": "0.1.0",
+  "private": true,
+  "main": "base.cjs"
+}
