@@ -51,6 +51,8 @@ export const API_KEY_SCOPE = {
   PAYMENTS_READ: 'payments:read',
   PAYMENTS_WRITE: 'payments:write',
   REFUNDS_WRITE: 'refunds:write',
+  WEBHOOKS_READ: 'webhooks:read',
+  WEBHOOKS_WRITE: 'webhooks:write',
 } as const;
 
 export type ApiKeyScope = (typeof API_KEY_SCOPE)[keyof typeof API_KEY_SCOPE];
@@ -97,3 +99,7 @@ export type SupportedCurrency = 'INR' | 'USD';
 
 /** Integer minor units (e.g., 10050 paise = ₹100.50). Never use floats for money. */
 export type MoneyMinor = bigint;
+
+export * from './webhook-signing';
+export * from './webhook-crypto';
+export * from './ssrf-guard';

@@ -127,6 +127,8 @@ export const apiKeyScopeSchema = z.enum([
   API_KEY_SCOPE.PAYMENTS_READ,
   API_KEY_SCOPE.PAYMENTS_WRITE,
   API_KEY_SCOPE.REFUNDS_WRITE,
+  API_KEY_SCOPE.WEBHOOKS_READ,
+  API_KEY_SCOPE.WEBHOOKS_WRITE,
 ]);
 
 export const createApiKeySchema = z
@@ -264,6 +266,78 @@ export const listRefundsQuerySchema = z.object({
   paymentId: z.string().uuid().optional(),
   status: refundStatusSchema.optional(),
   currency: currencySchema.optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+// ---------------------------------------------------------------------------
+// Phase 10: Merchant Webhooks Schemas
+// ---------------------------------------------------------------------------
+
+export const webhookEventTypeSchema = z.enum([
+  'payment.succeeded',
+  'payment.refunded',
+]);
+
+export const webhookDeliveryStatusSchema = z.enum([
+  'PENDING',
+  'PROCESSING',
+  'SUCCEEDED',
+  'DELIVERED',
+  'FAILED',
+  'DLQ',
+]);
+
+export const createWebhookEndpointSchema = z
+  .object({
+    url: z.string().trim().url().max(2048),
+    subscribedEvents: z
+      .array(webhookEventTypeSchema)
+      .min(1, 'At least one event type must be subscribed')
+      .max(10)
+      .transform((arr) => Array.from(new Set(arr))),
+  })
+  .strict();
+
+export const updateWebhookEndpointSchema = z
+  .object({
+    url: z.string().trim().url().max(2048).optional(),
+    subscribedEvents: z
+      .array(webhookEventTypeSchema)
+      .min(1, 'At least one event type must be subscribed')
+      .max(10)
+      .transform((arr) => Array.from(new Set(arr)))
+      .optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      data.url !== undefined ||
+      data.subscribedEvents !== undefined ||
+      data.isActive !== undefined,
+    { message: 'At least one field (url, subscribedEvents, isActive) must be provided' },
+  );
+
+export const rotateWebhookSecretSchema = z
+  .object({
+    gracePeriodSeconds: z.coerce.number().int().min(0).max(86400).default(3600),
+  })
+  .strict();
+
+export const listWebhookEndpointsQuerySchema = z.object({
+  isActive: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+export const listWebhookDeliveriesQuerySchema = z.object({
+  endpointId: z.string().uuid().optional(),
+  eventType: webhookEventTypeSchema.optional(),
+  status: webhookDeliveryStatusSchema.optional(),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });

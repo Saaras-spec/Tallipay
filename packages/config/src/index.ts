@@ -48,6 +48,21 @@ export interface KafkaConsumerConfig {
   shutdownTimeoutMs: number;
 }
 
+export interface WebhookWorkerConfig {
+  pollIntervalMs: number;
+  batchSize: number;
+  leaseMs: number;
+  maxAttempts: number;
+  baseRetryMs: number;
+  maxRetryMs: number;
+  connectTimeoutMs: number;
+  requestTimeoutMs: number;
+  maxResponseBytes: number;
+  shutdownTimeoutMs: number;
+  allowInsecureHttp: boolean;
+  allowPrivateNetworkForTest: boolean;
+}
+
 export function loadBaseRuntimeConfig(
   env: Record<string, string | undefined> = {},
 ): BaseRuntimeConfig {
@@ -137,4 +152,52 @@ export function loadKafkaConsumerConfig(
     maxRetryMs: Number(env.INBOX_MAX_RETRY_MS ?? 2000),
     shutdownTimeoutMs: Number(env.INBOX_SHUTDOWN_TIMEOUT_MS ?? 10000),
   };
+}
+
+export function loadWebhookWorkerConfig(
+  env: Record<string, string | undefined> = process.env,
+): WebhookWorkerConfig {
+  const nodeEnv = env.NODE_ENV ?? 'development';
+  return {
+    pollIntervalMs: Number(env.WEBHOOK_POLL_INTERVAL_MS ?? 1000),
+    batchSize: Number(env.WEBHOOK_BATCH_SIZE ?? 25),
+    leaseMs: Number(env.WEBHOOK_LEASE_MS ?? 30000),
+    maxAttempts: Number(env.WEBHOOK_MAX_ATTEMPTS ?? 5),
+    baseRetryMs: Number(env.WEBHOOK_BASE_RETRY_MS ?? 1000),
+    maxRetryMs: Number(env.WEBHOOK_MAX_RETRY_MS ?? 60000),
+    connectTimeoutMs: Number(env.WEBHOOK_CONNECT_TIMEOUT_MS ?? 3000),
+    requestTimeoutMs: Number(env.WEBHOOK_REQUEST_TIMEOUT_MS ?? 10000),
+    maxResponseBytes: Number(env.WEBHOOK_MAX_RESPONSE_BYTES ?? 16384),
+    shutdownTimeoutMs: Number(env.WEBHOOK_SHUTDOWN_TIMEOUT_MS ?? 10000),
+    allowInsecureHttp: nodeEnv !== 'production' && env.WEBHOOK_ALLOW_INSECURE_HTTP !== 'false',
+    allowPrivateNetworkForTest: env.WEBHOOK_ALLOW_PRIVATE_NETWORK_FOR_TEST === 'true',
+  };
+}
+
+export function loadWebhookSecretEncryptionKey(
+  env: Record<string, string | undefined> = process.env,
+): Buffer {
+  const raw = env.WEBHOOK_SECRET_ENCRYPTION_KEY;
+  if (raw && raw.trim().length > 0) {
+    const trimmed = raw.trim();
+    const buf = /^[0-9a-fA-F]{64}$/.test(trimmed)
+      ? Buffer.from(trimmed, 'hex')
+      : Buffer.from(trimmed, 'base64');
+    if (buf.length !== 32) {
+      throw new Error(
+        'WEBHOOK_SECRET_ENCRYPTION_KEY must decode to exactly 32 bytes (64 hex chars or 32-byte base64)',
+      );
+    }
+    return buf;
+  }
+
+  if ((env.NODE_ENV ?? 'development') === 'production') {
+    throw new Error('WEBHOOK_SECRET_ENCRYPTION_KEY is required in production');
+  }
+
+  // Non-production fallback derived deterministically for local dev/tests only
+  return Buffer.from(
+    '74616c6c697061795f6465765f776562686f6f6b5f6165735f3235365f6b6579',
+    'hex',
+  );
 }
