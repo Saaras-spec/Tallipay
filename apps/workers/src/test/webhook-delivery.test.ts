@@ -2,6 +2,7 @@ import { describe, it, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import https from 'node:https';
 import {
   loadKafkaConfig,
   loadKafkaConsumerConfig,
@@ -39,6 +40,72 @@ import { WebhookWorkerRunner } from '../webhook-delivery.worker';
 
 const uid = () => crypto.randomUUID();
 const SEED_MERCHANT_A = '00000000-0000-4000-8000-000000000101';
+
+function derLen(len: number): Buffer {
+  if (len < 128) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let v = len;
+  while (v > 0) {
+    bytes.unshift(v & 0xff);
+    v >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+function derTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+}
+function derSeq(...items: Buffer[]): Buffer {
+  return derTag(0x30, Buffer.concat(items));
+}
+function derBitStr(buf: Buffer): Buffer {
+  return derTag(0x03, Buffer.concat([Buffer.from([0x00]), buf]));
+}
+function derOid(bytes: number[]): Buffer {
+  return derTag(0x06, Buffer.from(bytes));
+}
+function derUtf8(s: string): Buffer {
+  return derTag(0x0c, Buffer.from(s, 'utf8'));
+}
+
+/** Generates a self-signed X.509 v3 cert with SAN=DNS:<sanHost> in pure Node crypto. */
+function generateSelfSignedCert(sanHost: string): { key: string; cert: string } {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+  });
+  const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+  const sha256RsaAlg = derSeq(
+    derOid([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]),
+    Buffer.from([0x05, 0x00]),
+  );
+  const name = derSeq(
+    derTag(0x31, derSeq(derOid([0x55, 0x04, 0x03]), derUtf8(sanHost))),
+  );
+  const validity = derSeq(
+    derTag(0x17, Buffer.from('250101000000Z', 'ascii')),
+    derTag(0x17, Buffer.from('350101000000Z', 'ascii')),
+  );
+  const sanExt = derSeq(
+    derOid([0x55, 0x1d, 0x11]),
+    derTag(0x04, derSeq(derTag(0x82, Buffer.from(sanHost, 'ascii')))),
+  );
+  const tbs = derSeq(
+    derTag(0xa0, derTag(0x02, Buffer.from([0x02]))),
+    derTag(0x02, Buffer.from([0x01])),
+    sha256RsaAlg,
+    name,
+    validity,
+    name,
+    spki,
+    derTag(0xa3, derSeq(sanExt)),
+  );
+  const sig = crypto.sign('sha256', tbs, privateKey);
+  const der = derSeq(tbs, sha256RsaAlg, derBitStr(sig));
+  const b64 = der.toString('base64').match(/.{1,64}/g)!.join('\n');
+  return {
+    key: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
+    cert: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`,
+  };
+}
 
 async function startLocalServer(
   handler: (
@@ -93,6 +160,10 @@ describe('Tallipay Phase 10 Webhook Delivery, HMAC Signing, SSRF & Recovery Test
   });
 
   beforeEach(async () => {
+    await prisma.webhookEndpoint.updateMany({
+      where: { merchantId: SEED_MERCHANT_A, isActive: true },
+      data: { isActive: false },
+    });
     await prisma.webhookDelivery.updateMany({
       where: { status: { in: ['PENDING', 'PROCESSING'] } },
       data: {
@@ -211,6 +282,9 @@ describe('Tallipay Phase 10 Webhook Delivery, HMAC Signing, SSRF & Recovery Test
       'http://[fe80::1]/hook',
       'http://[::ffff:127.0.0.1]/hook',
       'http://metadata.google.internal/computeMetadata/v1/',
+      'http://0x7f000001/hook',
+      'http://2130706433/hook',
+      'http://example.com%00.evil.com/hook',
     ];
 
     for (const url of blockedTargets) {
@@ -255,31 +329,79 @@ describe('Tallipay Phase 10 Webhook Delivery, HMAC Signing, SSRF & Recovery Test
       SsrfValidationError,
     );
 
-    // Redirect to private metadata IP must be blocked without following
-    const redirectSrv = await startLocalServer((_req, _body, res) => {
-      res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
-      res.end();
+    // Redirect to private metadata IP and redirect to localhost must be blocked without following
+    for (const loc of [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://localhost:8080/internal',
+    ]) {
+      const redirectSrv = await startLocalServer((_req, _body, res) => {
+        res.writeHead(302, { Location: loc });
+        res.end();
+      });
+      try {
+        await assert.rejects(
+          () =>
+            deliverPinnedWebhookHttp({
+              url: redirectSrv.url,
+              body: '{}',
+              headers: {},
+              connectTimeoutMs: 500,
+              requestTimeoutMs: 1000,
+              maxResponseBytes: 256,
+              allowInsecureHttp: true,
+              allowPrivateNetworkForTest: true,
+            }),
+          (err: unknown) =>
+            err instanceof WebhookHttpError &&
+            err.kind === 'REDIRECT_BLOCKED' &&
+            err.retryable === false,
+        );
+      } finally {
+        await redirectSrv.close();
+      }
+    }
+
+    // Live HTTPS TLS hostname verification with pinned IP
+    const { key, cert } = generateSelfSignedCert('webhooks.example.test');
+    const tlsSrv = https.createServer({ key, cert }, (_req, res) => {
+      res.writeHead(200);
+      res.end('tls-ok');
     });
+    await new Promise<void>((resolve) => tlsSrv.listen(0, '127.0.0.1', resolve));
+    const tlsPort = (tlsSrv.address() as { port: number }).port;
     try {
-      await assert.rejects(
-        () =>
-          deliverPinnedWebhookHttp({
-            url: redirectSrv.url,
-            body: '{}',
-            headers: {},
-            connectTimeoutMs: 500,
-            requestTimeoutMs: 1000,
-            maxResponseBytes: 256,
-            allowInsecureHttp: true,
-            allowPrivateNetworkForTest: true,
-          }),
-        (err: unknown) =>
-          err instanceof WebhookHttpError &&
-          err.kind === 'REDIRECT_BLOCKED' &&
-          err.retryable === false,
+      const okTls = await deliverPinnedWebhookHttp({
+        url: `https://webhooks.example.test:${tlsPort}/webhook`,
+        body: '{}',
+        headers: {},
+        connectTimeoutMs: 500,
+        requestTimeoutMs: 1000,
+        maxResponseBytes: 256,
+        allowInsecureHttp: false,
+        allowPrivateNetworkForTest: true,
+        dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+        ca: cert,
+      });
+      assert.equal(okTls.statusCode, 200);
+
+      await assert.rejects(() =>
+        deliverPinnedWebhookHttp({
+          url: `https://wrong.example.test:${tlsPort}/webhook`,
+          body: '{}',
+          headers: {},
+          connectTimeoutMs: 500,
+          requestTimeoutMs: 1000,
+          maxResponseBytes: 256,
+          allowInsecureHttp: false,
+          allowPrivateNetworkForTest: true,
+          dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+          ca: cert,
+        }),
       );
     } finally {
-      await redirectSrv.close();
+      await new Promise<void>((resolve, reject) =>
+        tlsSrv.close((err) => (err ? reject(err) : resolve())),
+      );
     }
   });
 
@@ -481,6 +603,56 @@ describe('Tallipay Phase 10 Webhook Delivery, HMAC Signing, SSRF & Recovery Test
     } finally {
       await srv.close();
     }
+
+    // Lease expiry during active slow HTTP request -> Worker 2 takes over, Worker 1 stale result ignored
+    const slowHttpSrv = await startLocalServer((_req, _body, res) => {
+      setTimeout(() => {
+        if (!res.destroyed) {
+          res.writeHead(200);
+          res.end('slow-ok');
+        }
+      }, 140);
+    });
+    try {
+      const { ep: slowEp } = await createTestEndpoint(slowHttpSrv.url);
+      const { delivery: slowDel } = await createTestDelivery(slowEp.id);
+
+      const slowW1 = new WebhookDeliveryService(
+        prisma,
+        { ...baseCfg, leaseMs: 40, batchSize: 1 },
+        encryptionKey,
+        logger,
+        metrics,
+        'slow-w1',
+      );
+      const slowW2 = new WebhookDeliveryService(
+        prisma,
+        { ...baseCfg, leaseMs: 30000, batchSize: 1 },
+        encryptionKey,
+        logger,
+        metrics,
+        'slow-w2',
+      );
+
+      const w1Claim = await slowW1.claimBatch();
+      assert.equal(w1Claim.length, 1);
+      const w1DeliverPromise = slowW1.deliverClaimedBatch(w1Claim);
+
+      // Wait until w1's 40ms lease expires while its 140ms HTTP request is still in-flight
+      await new Promise((r) => setTimeout(r, 65));
+      const w2Res = await slowW2.runOnce();
+      assert.equal(w2Res.expiredClaims, 1);
+
+      const w1Res = await w1DeliverPromise;
+      assert.equal(w1Res.staleIgnored, 1);
+
+      const finalSlow = await prisma.webhookDelivery.findUniqueOrThrow({ where: { id: slowDel.id } });
+      assert.equal(finalSlow.status, 'SUCCEEDED');
+      assert.equal(finalSlow.attemptCount, 1);
+      assert.equal((finalSlow.attemptHistory as unknown[]).length, 1);
+    } finally {
+      await slowHttpSrv.close();
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -568,23 +740,23 @@ describe('Tallipay Phase 10 Webhook Delivery, HMAC Signing, SSRF & Recovery Test
     });
 
     try {
-      // A. In-flight delivery with secretVersion=1 uses previousSecretEncrypted during grace period
+      // A. In-flight delivery scheduled under v1 survives TWO rotations (v1 -> v2 -> v3)
+      // AND grace period expiry, signing with its exact snapshotted v1 secret!
       const secretV1 = generateWebhookSecret();
       const secretV2 = generateWebhookSecret();
+      const secretV3 = generateWebhookSecret();
       const ep = await prisma.webhookEndpoint.create({
         data: {
           merchantId: SEED_MERCHANT_A,
           url: srv.url,
-          secretEncrypted: encryptWebhookSecret(secretV2, encryptionKey),
-          secretVersion: 2,
-          previousSecretEncrypted: encryptWebhookSecret(secretV1, encryptionKey),
-          previousSecretExpiresAt: new Date(Date.now() + 60_000),
+          secretEncrypted: encryptWebhookSecret(secretV1, encryptionKey),
+          secretVersion: 1,
           subscribedEvents: ['payment.succeeded'],
           isActive: true,
         },
       });
 
-      const outboxRot = await prisma.outboxEvent.create({
+      const outboxV1 = await prisma.outboxEvent.create({
         data: {
           merchantId: SEED_MERCHANT_A,
           aggregateType: 'Payment',
@@ -594,21 +766,43 @@ describe('Tallipay Phase 10 Webhook Delivery, HMAC Signing, SSRF & Recovery Test
           payload: { paymentId: uid(), amountMinor: 1000, currency: 'INR' },
         },
       });
-      const delRot = await prisma.webhookDelivery.create({
-        data: {
-          endpointId: ep.id,
-          merchantId: SEED_MERCHANT_A,
-          outboxEventId: outboxRot.id,
+      await prisma.$transaction((tx) =>
+        scheduleWebhookDeliveriesInTx(tx, {
+          eventId: outboxV1.id,
           eventType: 'payment.succeeded',
-          secretVersion: 1,
-          payload: { eventId: outboxRot.id },
-          status: 'PENDING',
+          aggregateType: 'Payment',
+          aggregateId: outboxV1.aggregateId,
+          merchantId: SEED_MERCHANT_A,
+          occurredAt: outboxV1.createdAt.toISOString(),
+          schemaVersion: 1,
+          correlationId: outboxV1.correlationId,
+          payload: { paymentId: outboxV1.aggregateId, amountMinor: 1000, currency: 'INR' },
+        }),
+      );
+
+      // Rotate v1 -> v2, then v2 -> v3 with expired grace period
+      await prisma.webhookEndpoint.update({
+        where: { id: ep.id },
+        data: {
+          secretEncrypted: encryptWebhookSecret(secretV2, encryptionKey),
+          secretVersion: 2,
+          previousSecretEncrypted: encryptWebhookSecret(secretV1, encryptionKey),
+          previousSecretExpiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+      await prisma.webhookEndpoint.update({
+        where: { id: ep.id },
+        data: {
+          secretEncrypted: encryptWebhookSecret(secretV3, encryptionKey),
+          secretVersion: 3,
+          previousSecretEncrypted: encryptWebhookSecret(secretV2, encryptionKey),
+          previousSecretExpiresAt: new Date(Date.now() - 1000),
         },
       });
 
       const svc = new WebhookDeliveryService(prisma, baseCfg, encryptionKey, logger, metrics);
       await svc.runOnce();
-      const rotReq = receivedEvents.find((e) => e.eventId === outboxRot.id)!;
+      const rotReq = receivedEvents.find((e) => e.eventId === outboxV1.id)!;
       assert.equal(
         verifyWebhookSignature({
           secret: secretV1,
@@ -619,44 +813,13 @@ describe('Tallipay Phase 10 Webhook Delivery, HMAC Signing, SSRF & Recovery Test
         true,
       );
 
-      // Expired previous secret must NOT be used; falls back to current secretV2
-      await prisma.webhookEndpoint.update({
-        where: { id: ep.id },
-        data: { previousSecretExpiresAt: new Date(Date.now() - 1000) },
+      // Retention policy: signingSecretEncrypted is cleared once SUCCEEDED
+      const savedAfterSuccess = await prisma.webhookDelivery.findFirstOrThrow({
+        where: { endpointId: ep.id, outboxEventId: outboxV1.id },
       });
-      const outboxExp = await prisma.outboxEvent.create({
-        data: {
-          merchantId: SEED_MERCHANT_A,
-          aggregateType: 'Payment',
-          aggregateId: uid(),
-          eventType: 'payment.succeeded',
-          correlationId: `corr_exp_${uid()}`,
-          payload: { paymentId: uid(), amountMinor: 2000, currency: 'INR' },
-        },
-      });
-      await prisma.webhookDelivery.create({
-        data: {
-          endpointId: ep.id,
-          merchantId: SEED_MERCHANT_A,
-          outboxEventId: outboxExp.id,
-          eventType: 'payment.succeeded',
-          secretVersion: 1,
-          payload: { eventId: outboxExp.id },
-          status: 'PENDING',
-        },
-      });
-      await svc.runOnce();
-      const expReq = receivedEvents.find((e) => e.eventId === outboxExp.id)!;
-      assert.equal(
-        verifyWebhookSignature({
-          secret: secretV2,
-          timestamp: expReq.ts,
-          rawBody: expReq.body,
-          signatureHeader: expReq.sig,
-        }).valid,
-        true,
-      );
-      void delRot;
+      assert.equal(savedAfterSuccess.status, 'SUCCEEDED');
+      assert.equal(savedAfterSuccess.secretVersion, 1);
+      assert.equal(savedAfterSuccess.signingSecretEncrypted, null);
 
       // B. Worker crash after HTTP 200 before DB finalization -> lease expires -> recovered & deduplicated by eventId
       const outboxCrash = await prisma.outboxEvent.create({

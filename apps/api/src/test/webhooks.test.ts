@@ -418,5 +418,17 @@ describe('Tallipay Phase 10 Webhook Registration, Management & Security Tests', 
         .set('Authorization', `Bearer ${merchantAToken}`),
     ]);
     assert.deepEqual([rd1.status, rd2.status].sort(), [200, 409]);
+
+    // Verify signingSecretEncrypted is never exposed in delivery APIs and manual redelivery
+    // updates the delivery's secretVersion to the endpoint's current secretVersion (3)
+    const winner = rd1.status === 200 ? rd1 : rd2;
+    assert.equal(winner.body.signingSecretEncrypted, undefined);
+    assert.equal(winner.body.secretVersion, 3);
+
+    const getDel = await request(httpServer)
+      .get(`/api/webhooks/deliveries/${failDelivery.id}`)
+      .set('Authorization', `Bearer ${merchantAToken}`)
+      .expect(200);
+    assert.equal(getDel.body.signingSecretEncrypted, undefined);
   });
 });

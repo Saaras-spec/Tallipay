@@ -46,7 +46,7 @@ const result = verifyWebhookSignature({
 - Secrets (`whsec_...`) are generated via `crypto.randomBytes(24)` and returned **once** at creation or rotation.
 - Stored encrypted at rest using **AES-256-GCM** (`v1:<iv>:<tag>:<ciphertext>`) via `WEBHOOK_SECRET_ENCRYPTION_KEY`.
 - Rotation (`POST /api/webhooks/endpoints/:id/rotate-secret`) acquires a `FOR UPDATE` row lock, increments `secretVersion`, and retains `previousSecretEncrypted` until `previousSecretExpiresAt` (`gracePeriodSeconds`).
-- `webhook_deliveries.secret_version` is snapshotted at scheduling time so in-flight deliveries deterministically use `previousSecretEncrypted` while `previousSecretExpiresAt > now()` and automatically fall back to `secretEncrypted` once expired.
+- **Encrypted Secret Snapshot & Retention**: When `scheduleWebhookDeliveriesInTx()` schedules a delivery, it atomically snapshots both `secret_version` and `signing_secret_encrypted` (AES-256-GCM) onto `webhook_deliveries`. Every automatic retry signs with that exact snapshotted secret even across multiple rotations (`v1 -> v2 -> v3`) or expired grace periods. Once a delivery reaches `SUCCEEDED`, `signing_secret_encrypted` is cleared (`NULL`) per retention policy. Manual redelivery (`POST /api/webhooks/deliveries/:id/redeliver`) refreshes `secret_version` and `signing_secret_encrypted` to the endpoint's current active secret.
 
 ## 5. SSRF & Network Protections
 

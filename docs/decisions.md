@@ -258,3 +258,16 @@ All significant architectural and engineering decisions for **Tallipay** are rec
 - **Alternatives Rejected**:
   - *Calling merchant URLs synchronously from Kafka inbox handlers*: Couples consumer throughput and offset commits to slow/down merchant endpoints.
   - *URL-string-only SSRF validation*: Vulnerable to DNS rebinding and IPv4-mapped IPv6 bypasses.
+
+---
+
+## ADR-020: Delivery-Level Encrypted Signing-Secret Snapshots
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 10 Final Hardening)
+- **Context**: Storing only `secretEncrypted` and one `previousSecretEncrypted` on `webhook_endpoints` breaks deterministic signing if a merchant rotates twice (`v1 -> v2 -> v3`) while a `v1` delivery is still in-flight or retrying.
+- **Decision**:
+  - Snapshot `secret_version` and AES-256-GCM `signing_secret_encrypted` onto `webhook_deliveries` atomically during `scheduleWebhookDeliveriesInTx()`.
+  - Use `row.signing_secret_encrypted` for every automatic retry of that delivery, and clear `signing_secret_encrypted = NULL` once `SUCCEEDED` for minimal secret retention.
+  - Refresh `secret_version` and `signing_secret_encrypted` from the endpoint's current active secret on explicit manual redelivery (`POST /api/webhooks/deliveries/:id/redeliver`).
+- **Alternatives Rejected**:
+  - *Maintaining an unbounded `webhook_endpoint_secrets` history table*: Increases secret sprawl and requires separate retention sweeping.
