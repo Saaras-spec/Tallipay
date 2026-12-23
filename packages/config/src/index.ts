@@ -42,6 +42,7 @@ export interface KafkaConsumerConfig {
   sessionTimeoutMs: number;
   heartbeatIntervalMs: number;
   maxRetries: number;
+  maxTotalAttempts: number;
   baseRetryMs: number;
   maxRetryMs: number;
   shutdownTimeoutMs: number;
@@ -131,6 +132,7 @@ export function loadKafkaConsumerConfig(
     sessionTimeoutMs: Number(env.KAFKA_CONSUMER_SESSION_TIMEOUT_MS ?? 30000),
     heartbeatIntervalMs: Number(env.KAFKA_CONSUMER_HEARTBEAT_INTERVAL_MS ?? 3000),
     maxRetries: Number(env.INBOX_MAX_RETRIES ?? 3),
+    maxTotalAttempts: Number(env.INBOX_MAX_TOTAL_ATTEMPTS ?? 6),
     baseRetryMs: Number(env.INBOX_BASE_RETRY_MS ?? 100),
     maxRetryMs: Number(env.INBOX_MAX_RETRY_MS ?? 2000),
     shutdownTimeoutMs: Number(env.INBOX_SHUTDOWN_TIMEOUT_MS ?? 10000),

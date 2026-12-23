@@ -89,8 +89,7 @@ export function derivePoisonEventId(
   const hash = crypto
     .createHash('sha256')
     .update(rawValue ?? '<null>')
-    .digest('hex')
-    .slice(0, 32);
+    .digest('hex');
   return `poison:${hash}`;
 }
 

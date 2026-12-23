@@ -276,6 +276,17 @@ export class KafkaJsConsumer implements EventConsumer {
         );
       }
 
+      if (this.stopping || !isRunning() || isStale()) {
+        this.logger.warn('kafka.consumer.batch_interrupted_before_commit', {
+          groupId: this.consumerConfig.groupId,
+          topic: batch.topic,
+          partition: batch.partition,
+          offset: message.offset,
+          stale: isStale(),
+        });
+        break;
+      }
+
       const nextOffset = (msgOffset + 1n).toString();
       await this.commitPartitionOffset(batch.topic, batch.partition, nextOffset);
       resolveOffset(message.offset);

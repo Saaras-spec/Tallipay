@@ -79,6 +79,25 @@ export class InboxService {
         const latencyMs = Date.now() - startMs;
         this.metrics.observeSummary('tallipay_inbox_processing_latency_ms', latencyMs);
 
+        if (txResult.outcome === 'POISON_MAX_RETRIES') {
+          this.metrics.incCounter('tallipay_inbox_poison_messages_total', 1);
+          this.logger.error('inbox.event.poison', {
+            eventId: envelope.eventId,
+            eventType: envelope.eventType,
+            consumerGroup,
+            correlationId: envelope.correlationId,
+            reason: 'MAX_RETRIES_EXCEEDED',
+            attemptCount: txResult.attemptCount,
+          });
+          return {
+            status: 'POISON',
+            shouldCommitOffset: true,
+            eventId: envelope.eventId,
+            attemptCount: txResult.attemptCount,
+            error: '[MAX_RETRIES_EXCEEDED] Exceeded maximum total delivery attempts',
+          };
+        }
+
         if (txResult.outcome === 'DUPLICATE') {
           this.metrics.incCounter('tallipay_inbox_duplicates_total', 1);
           this.logger.info('inbox.event.duplicate', {
@@ -167,7 +186,11 @@ export class InboxService {
     envelope: ValidatedInboxEnvelope,
     handler: InboxEventHandler,
     attemptInRun: number,
-  ): Promise<{ outcome: 'PROCESSED'; attemptCount: number } | { outcome: 'DUPLICATE' }> {
+  ): Promise<
+    | { outcome: 'PROCESSED'; attemptCount: number }
+    | { outcome: 'DUPLICATE' }
+    | { outcome: 'POISON_MAX_RETRIES'; attemptCount: number }
+  > {
     return this.prisma.$transaction(async (tx) => {
       const payloadJson = JSON.stringify(envelope);
 
@@ -201,9 +224,9 @@ export class InboxService {
 
       if (inserted.length === 0) {
         const existing = await tx.$queryRaw<
-          Array<{ id: string; status: string; attempt_count: number }>
+          Array<{ id: string; status: string; attempt_count: number; last_error: string | null }>
         >`
-          SELECT id, status::text AS status, attempt_count
+          SELECT id, status::text AS status, attempt_count, last_error
           FROM inbox_events
           WHERE consumer_group = ${consumerGroup}
             AND event_id = ${envelope.eventId}
@@ -215,7 +238,32 @@ export class InboxService {
           return { outcome: 'DUPLICATE' };
         }
 
-        nextAttemptCount = Math.max(attemptInRun, (row?.attempt_count ?? 0) + 1);
+        const maxTotalAttempts = Math.max(
+          this.config.maxTotalAttempts,
+          this.config.maxRetries,
+        );
+        if (
+          row &&
+          row.status === 'FAILED' &&
+          row.attempt_count >= maxTotalAttempts
+        ) {
+          const poisonMsg =
+            `[MAX_RETRIES_EXCEEDED] Exceeded ${maxTotalAttempts} total attempts; last error: ${row.last_error ?? 'unknown'}`.slice(
+              0,
+              1000,
+            );
+          await tx.$executeRaw`
+            UPDATE inbox_events
+            SET status = 'POISON'::inbox_status,
+                last_error = ${poisonMsg},
+                updated_at = now()
+            WHERE consumer_group = ${consumerGroup}
+              AND event_id = ${envelope.eventId}
+          `;
+          return { outcome: 'POISON_MAX_RETRIES', attemptCount: row.attempt_count };
+        }
+
+        nextAttemptCount = (row?.attempt_count ?? 0) + attemptInRun;
         await tx.$executeRaw`
           UPDATE inbox_events
           SET status = 'PROCESSING'::inbox_status,
@@ -276,9 +324,10 @@ export class InboxService {
         ON CONFLICT (consumer_group, event_id) DO UPDATE
         SET status = CASE
               WHEN inbox_events.status = 'PROCESSED' THEN 'PROCESSED'::inbox_status
+              WHEN inbox_events.status = 'POISON' THEN 'POISON'::inbox_status
               ELSE 'FAILED'::inbox_status
             END,
-            attempt_count = inbox_events.attempt_count + 1,
+            attempt_count = inbox_events.attempt_count + EXCLUDED.attempt_count,
             last_error = EXCLUDED.last_error,
             updated_at = now()
       `;
