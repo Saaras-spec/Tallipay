@@ -15,6 +15,7 @@ import { MerchantsModule } from './modules/merchants/merchants.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { RefundsModule } from './modules/refunds/refunds.module';
 import { UsersModule } from './modules/users/users.module';
+import { WebhooksModule } from './modules/webhooks/webhooks.module';
 
 @Module({
   imports: [
@@ -35,6 +36,7 @@ import { UsersModule } from './modules/users/users.module';
     LedgerModule,
     PaymentsModule,
     RefundsModule,
+    WebhooksModule,
   ],
   controllers: [HealthController],
   providers: [
