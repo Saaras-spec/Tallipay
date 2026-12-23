@@ -567,7 +567,9 @@ model OutboxEvent {
   status        OutboxStatus @default(PENDING)
   attemptCount   Int          @default(0) @map("attempt_count")
   lastError      String?      @map("last_error")
+  failedAt       DateTime?    @map("failed_at") @db.Timestamptz(6)
   claimedBy      String?      @map("claimed_by")
+  leaseToken     String?      @map("lease_token") @db.Uuid
   claimedAt      DateTime?    @map("claimed_at") @db.Timestamptz(6)
   leaseExpiresAt DateTime?    @map("lease_expires_at") @db.Timestamptz(6)
   nextRetryAt    DateTime?    @map("next_retry_at") @db.Timestamptz(6)
