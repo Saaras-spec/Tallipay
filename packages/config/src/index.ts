@@ -36,6 +36,17 @@ export interface OutboxWorkerConfig {
   maxRetryMs: number;
 }
 
+export interface KafkaConsumerConfig {
+  groupId: string;
+  topics: string[];
+  sessionTimeoutMs: number;
+  heartbeatIntervalMs: number;
+  maxRetries: number;
+  baseRetryMs: number;
+  maxRetryMs: number;
+  shutdownTimeoutMs: number;
+}
+
 export function loadBaseRuntimeConfig(
   env: Record<string, string | undefined> = {},
 ): BaseRuntimeConfig {
@@ -93,5 +104,35 @@ export function loadOutboxWorkerConfig(
     maxRetries: Number(env.OUTBOX_MAX_RETRIES ?? 5),
     baseRetryMs: Number(env.OUTBOX_BASE_RETRY_MS ?? 1000),
     maxRetryMs: Number(env.OUTBOX_MAX_RETRY_MS ?? 60000),
+  };
+}
+
+export function loadKafkaConsumerConfig(
+  env: Record<string, string | undefined> = process.env,
+): KafkaConsumerConfig {
+  const rawTopics = env.KAFKA_CONSUMER_TOPICS ?? 'payment.succeeded,payment.refunded';
+  const topics = rawTopics
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+
+  if (topics.length === 0) {
+    throw new Error('KAFKA_CONSUMER_TOPICS must contain at least one topic');
+  }
+
+  const groupId = (env.KAFKA_CONSUMER_GROUP_ID ?? 'tallipay-payment-events-consumer').trim();
+  if (!groupId) {
+    throw new Error('KAFKA_CONSUMER_GROUP_ID must not be empty');
+  }
+
+  return {
+    groupId,
+    topics,
+    sessionTimeoutMs: Number(env.KAFKA_CONSUMER_SESSION_TIMEOUT_MS ?? 30000),
+    heartbeatIntervalMs: Number(env.KAFKA_CONSUMER_HEARTBEAT_INTERVAL_MS ?? 3000),
+    maxRetries: Number(env.INBOX_MAX_RETRIES ?? 3),
+    baseRetryMs: Number(env.INBOX_BASE_RETRY_MS ?? 100),
+    maxRetryMs: Number(env.INBOX_MAX_RETRY_MS ?? 2000),
+    shutdownTimeoutMs: Number(env.INBOX_SHUTDOWN_TIMEOUT_MS ?? 10000),
   };
 }
