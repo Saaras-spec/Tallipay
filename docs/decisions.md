@@ -1,0 +1,160 @@
+# Architecture Decisions Log
+
+All significant architectural and engineering decisions for **Tallipay** are recorded here in lightweight ADR format.
+
+---
+
+## ADR-001: Modular Monolith with Independent Background Workers
+- **Date**: 2026-12-22
+- **Status**: Accepted (Phase 1)
+- **Context**: A distributed payment platform needs strong transactional guarantees across payments, ledger, idempotency, and outbox records while still demonstrating asynchronous processing (Kafka, outbox publisher, webhook delivery, reconciliation, ML fraud scoring).
+- **Decision**: Build the core backend (`apps/api`) as a NestJS modular monolith with strict module boundaries and dependency-injected interfaces. Run asynchronous workloads in separate worker entry points (`apps/workers`) sharing the same workspace packages. Keep the Python ML fraud service (`apps/fraud-ml`) separate because it uses the Python/FastAPI/Scikit-learn ecosystem.
+- **Alternatives Rejected**:
+  - *Many independent microservices from day 1*: Adds network failure modes, distributed transaction complexity, and deployment overhead without solving a real scaling bottleneck yet.
+  - *Single process running API + all consumers*: Couples API latency and crash blast radius to background jobs.
+
+---
+
+## ADR-002: Atomic Single-Transaction Commit for Payment Capture, Ledger Posting, and Outbox
+- **Date**: 2026-12-22
+- **Status**: Accepted (Phase 1 — Override #2)
+- **Context**: If a payment is marked `SUCCEEDED` in one transaction and the ledger posting happens later via a Kafka consumer, a crash or lag creates a window where the payment appears succeeded with no accounting record.
+- **Decision**: Commit three things atomically inside **one PostgreSQL transaction**:
+  1. Payment status transition (e.g., to `SUCCEEDED`)
+  2. Balanced double-entry `LedgerTransaction` + `LedgerEntry` rows
+  3. Corresponding `OutboxEvent` row (e.g., `payment.succeeded`, `ledger.posted`)
+  Kafka consumers are used for downstream asynchronous work—never for the initial ledger posting.
+- **Alternatives Rejected**:
+  - *Eventual-consistency ledger posting via Kafka consumer*: Introduces drift between payment truth and ledger truth.
+  - *Dual writes (DB write + direct Kafka publish)*: Fails if the process crashes between DB commit and Kafka ack.
+
+---
+
+## ADR-003: Explicit `UNKNOWN` Payment State for Unresolved Provider Outcomes
+- **Date**: 2026-12-22
+- **Status**: Accepted (Phase 1 — Override #1)
+- **Context**: Network timeouts or 5xx responses from a payment provider do not prove whether the customer was charged. Retrying by creating a new charge risks double-charging.
+- **Decision**: Add `UNKNOWN` to the payment lifecycle state machine. Any timeout or ambiguous provider response transitions the payment to `UNKNOWN` (not `FAILED`). Automatic failover to a second provider is strictly forbidden from `UNKNOWN`.
+- **Resolution Path**:
+  1. Background verification worker polls `provider.fetchPayment()` using exponential backoff with jitter.
+  2. Incoming verified provider webhooks resolve `UNKNOWN` -> `SUCCEEDED` or `FAILED` idempotently.
+  3. If unresolved past the configured window, a reconciliation discrepancy is raised for manual/admin investigation.
+- **Alternatives Rejected**:
+  - *Treat timeout as `FAILED`*: Risks double-charging if the provider actually captured the funds.
+  - *Automatic failover to another provider on timeout*: Causes duplicate charges across providers.
+
+---
+
+## ADR-004: Database-Enforced Ledger Balance and Immutability
+- **Date**: 2026-12-22
+- **Status**: Accepted (Phase 1 — Override #3)
+- **Context**: Application-level checks alone can be bypassed by bugs, race conditions, or manual SQL scripts.
+- **Decision**: Enforce financial invariants in PostgreSQL using custom SQL migrations alongside Prisma (inside `packages/database`):
+  - Monetary amounts stored strictly as integer minor units (`BIGINT`, e.g., paise for INR).
+  - `CHECK (amount_minor > 0)` on `ledger_entries`.
+  - **Deferred constraint trigger** on `ledger_entries` verifying at commit that every posted `ledger_transaction` has `SUM(debits) = SUM(credits)` and at least two entries.
+  - Triggers blocking `UPDATE` and `DELETE` on posted `ledger_transactions` and `ledger_entries`.
+- **Alternatives Rejected**:
+  - *Application-only validation*: Fails to protect against direct SQL updates or partial inserts.
+  - *Floating-point math in JS*: Rounding bugs; integer minor units eliminate precision errors.
+
+---
+
+## ADR-005: Idempotency Built with Payment Engine
+- **Date**: 2026-12-22
+- **Status**: Accepted (Phase 1 — Override #4)
+- **Context**: Retrofitting idempotency onto an existing payment engine risks leaving non-idempotent race windows.
+- **Decision**: Implement PostgreSQL-backed idempotency (`IdempotencyKey` table with unique `(merchantId, operation, key)` constraint, request SHA-256 fingerprint, response snapshot, and expiration) alongside the payment engine. Concurrency conflicts are serialized via unique constraint + row-level state (`IN_PROGRESS` / `COMPLETED`).
+- **Alternatives Rejected**:
+  - *Redis-only idempotency*: Vulnerable to eviction, restart loss, or non-atomic split from PostgreSQL.
+  - *Deferring idempotency until after the payment engine*: Violates correctness-first priority.
+
+---
+
+## ADR-006: Fail-Open Fraud Service & Honest ML Claims
+- **Date**: 2026-12-22
+- **Status**: Accepted (Phase 1 — Override #5)
+- **Context**: An unavailable ML sidecar must not cause total payment outage, and models trained on unrelated public datasets cannot be claimed as production-validated for Tallipay traffic.
+- **Decision**: Wrap calls to `apps/fraud-ml` with strict timeouts. If unavailable, log the failure, emit a metric, record `fraud_check_status = SKIPPED`, and allow payment processing to continue (fail-open). Stage 2 ML scores flag transactions for review rather than auto-rejecting. Documentation will explicitly state dataset provenance and limitations.
+- **Alternatives Rejected**:
+  - *Fail-closed fraud check*: Creates a hard dependency between checkout availability and the ML service.
+  - *Auto-blocking on unvalidated ML model*: Risks rejecting legitimate payments.
+
+---
+
+## ADR-007: Incremental Infrastructure & Tests in Every Phase
+- **Date**: 2026-12-22
+- **Status**: Accepted (Phase 1 — Override #4)
+- **Context**: Waiting until the end for tests or Docker Compose slows feedback and risks broken migrations.
+- **Decision**:
+  - Add PostgreSQL to `docker-compose.yml` during foundation setup.
+  - Write unit and/or integration tests in **every phase**.
+  - Add Redis, Kafka, Prometheus, Grafana, API, web, and fraud-ml services incrementally as their phases arrive.
+- **Alternatives Rejected**:
+  - *SQLite or mocked DB for early phases*: Hides PostgreSQL-specific constraints and deferred triggers.
+  - *Deferring all testing until the end*: High regression risk.
+
+---
+
+## ADR-008: Finalized Brand Identity — Tallipay
+- **Date**: 2026-12-22
+- **Status**: Accepted
+- **Context**: Initial prompt referenced two names; the repository is named `Tallipay`.
+- **Decision**: Standardize all documentation, package scopes (`@tallipay/*`), Docker container names, and code references on **Tallipay**. Do not use any alternate project name.
+
+---
+
+## ADR-009: Turborepo + npm Workspaces Monorepo
+- **Date**: 2026-12-22
+- **Status**: Accepted
+- **Context**: Splitting shared types, validation schemas, database schema, config, logger, observability, and lint/TS configs into dedicated workspace packages prevents coupling and enables clean task orchestration across `apps/web`, `apps/api`, and `apps/workers`.
+- **Decision**:
+  - Use **Turborepo + npm workspaces** for all JS/TS apps and packages under `@tallipay/*`.
+  - Keep `apps/fraud-ml` inside `apps/` with its own independent Python environment (`pyproject.toml` / `requirements.txt`).
+  - Keep the Prisma schema and migrations inside `packages/database` (`@tallipay/database`).
+  - Enforce a strict acyclic dependency graph between shared packages.
+- **Alternatives Rejected**:
+  - *Flat npm workspaces without Turborepo*: Loses dependency-aware task pipelines (`^build`) and caching across growing packages.
+  - *Putting `prisma/` at the repo root*: Breaks encapsulation; `packages/database` owns the schema, generated client, and DB helpers cleanly.
+  - *Separate `services/` top-level folder for Python*: Unifies all deployable apps cleanly under `apps/` as requested.
+
+---
+
+## ADR-010: Refresh Token Family Rotation & Coexisting JWT / API Key Contexts
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 4)
+- **Context**: Bearer JWTs and merchant API keys serve different callers (human dashboard sessions vs. server-to-server merchant integrations) and must never confuse authorization contexts or allow silent refresh-token replay.
+- **Decision**:
+  - Store only SHA-256 hashes of CSPRNG refresh tokens in `refresh_tokens` grouped by `family_id`. Lock rows with `SELECT ... FOR UPDATE` on `/auth/refresh`; if a previously rotated or revoked token is replayed, revoke the entire `family_id`, increment `users.token_version` (invalidating active access JWTs immediately), and record `auth.refresh.reuse_detected`.
+  - Authenticate API keys (`tp_live_<12-hex-prefix>_<48-hex-secret>`) via `x-api-key` lookup on unique `key_prefix` + `crypto.timingSafeEqual` on SHA-256 `key_hash`. Reject requests sending both `Authorization` and `x-api-key`. Opt routes into API key auth explicitly via `@AllowApiKey()` + `@Scopes(...)`.
+- **Alternatives Rejected**:
+  - *Stateless JWT refresh tokens*: Cannot detect replay or revoke compromised sessions before expiry.
+  - *Scanning all API keys with Argon2/bcrypt*: O(N) CPU cost per API request; prefix-indexed lookup + SHA-256 + `timingSafeEqual` on 192-bit CSPRNG secrets is O(log N) and brute-force resistant.
+
+---
+
+## ADR-011: Short DB Transactions Around Provider Calls & Two-Layer Idempotency
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 5)
+- **Context**: Holding a PostgreSQL transaction open while calling an external payment provider exhausts connection pools and amplifies lock contention. Additionally, API-level idempotency (preventing duplicate `Payment` rows from merchant retries) is distinct from provider-side idempotency (preventing duplicate charges on outbound provider calls).
+- **Decision**:
+  - Split payment creation into **two short DB transactions** (TX #1 creates `Payment` + `PaymentAttempt #1`; external `provider.initiatePayment()` runs outside any DB TX; TX #2 locks `payments` `FOR UPDATE` and persists the state transition).
+  - Scope API idempotency by `(merchant_id, operation, key)` in `idempotency_keys` with canonical SHA-256 fingerprinting and `409` on payload mismatch.
+  - Pass a deterministic `providerIdempotencyKey` (`tallipay_pay_<paymentId>_att_<attemptNumber>`) to the provider adapter.
+- **Alternatives Rejected**:
+  - *Single long DB transaction wrapping the HTTP provider call*: Holds row locks and pool connections across network latency/timeouts.
+  - *In-memory idempotency map*: Fails across restarts and concurrent instances.
+
+---
+
+## ADR-012: Stale `IN_PROGRESS` Idempotency Recovery & In-Flight `PROCESSING` Lock
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 5 Hardening)
+- **Context**: If the API process crashes after creating `Payment` + `PaymentAttempt` (and after the provider captures funds) but before updating `idempotency_keys` to `COMPLETED`, a client retry with the same `Idempotency-Key` must recover safely without creating a second payment or blindly initiating a second provider attempt. Additionally, an expiration worker must never expire a payment whose provider call is actively in flight.
+- **Decision**:
+  - Attach `idempotency_keys.resource_id = payment.id` inside DB TX #1 alongside `Payment` creation.
+  - Transition `Payment` to `PROCESSING` inside DB TX #1 before calling the external provider; only transition `PROCESSING -> PENDING` if the provider explicitly returns an async `PENDING` status. Thus `PaymentExpirationService` (`WHERE status IN ('CREATED', 'PENDING')`) never races with in-flight provider calls.
+  - When a retry encounters an `IN_PROGRESS` key past `IDEMPOTENCY_STALE_MS`, atomically claim recovery via `UPDATE idempotency_keys SET updated_at = now() WHERE id = $1 AND status = 'IN_PROGRESS' AND updated_at <= $cutoff RETURNING id, resource_id`. The single winner calls `verifyPaymentInternal()` on the existing `resource_id` (never creating a new payment or attempt) and completes the idempotency record.
+- **Alternatives Rejected**:
+  - *Infinite polling on `IN_PROGRESS`*: Deadlocks retries permanently after a process crash.
+  - *Deleting stale `IN_PROGRESS` rows blindly*: Causes duplicate payments and double charges if the original payment was already sent to the provider.
