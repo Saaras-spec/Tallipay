@@ -1,0 +1,9 @@
+[project]
+name = "tallipay-fraud-ml"
+version = "0.1.0"
+description = "Tallipay ML fraud scoring service (FastAPI + Pandas + Scikit-learn)"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.tallipay]
+note = "Python dependencies are managed independently from the Turborepo JS/TS workspace. FastAPI, Pandas, and Scikit-learn will be added in Phase 15."

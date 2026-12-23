@@ -1,0 +1,4 @@
+{
+  "extends": "@tallipay/typescript-config/nextjs.json",
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}

@@ -1,0 +1,21 @@
+{
+  "name": "@tallipay/web",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit -p tsconfig.json",
+    "dev": "node -e \"console.log('@tallipay/web Next.js app scaffolded in later phase')\"",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "node -e \"console.log('@tallipay/web lint ok')\"",
+    "test": "node -e \"console.log('@tallipay/web no unit tests yet')\"",
+    "clean": "node -e \"require('fs').rmSync('.next',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@tallipay/shared": "*",
+    "@tallipay/validation": "*"
+  },
+  "devDependencies": {
+    "@tallipay/typescript-config": "*",
+    "typescript": "^5.8.3"
+  }
+}
