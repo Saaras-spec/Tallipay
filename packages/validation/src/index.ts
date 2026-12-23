@@ -123,6 +123,7 @@ export const apiKeyScopeSchema = z.enum([
   API_KEY_SCOPE.API_KEYS_READ,
   API_KEY_SCOPE.API_KEYS_WRITE,
   API_KEY_SCOPE.AUDIT_READ,
+  API_KEY_SCOPE.LEDGER_READ,
   API_KEY_SCOPE.PAYMENTS_READ,
   API_KEY_SCOPE.PAYMENTS_WRITE,
   API_KEY_SCOPE.REFUNDS_WRITE,
@@ -168,6 +169,101 @@ export const listPaymentsQuerySchema = z.object({
   orderId: z.string().trim().min(1).max(128).optional(),
   from: z.string().datetime().optional(),
   to: z.string().datetime().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+// ---------------------------------------------------------------------------
+// Phase 6: Double-Entry Ledger Schemas
+// ---------------------------------------------------------------------------
+
+export const ledgerAccountTypeSchema = z.enum([
+  'ASSET',
+  'LIABILITY',
+  'REVENUE',
+  'EXPENSE',
+  'EQUITY',
+  'CLEARING',
+  'PAYABLE',
+]);
+
+export const ledgerTransactionTypeSchema = z.enum([
+  'PAYMENT_CAPTURE',
+  'PROVIDER_FEE',
+  'REFUND',
+  'REVERSAL',
+  'MANUAL_ADJUSTMENT',
+]);
+
+export const createLedgerAccountSchema = z
+  .object({
+    merchantId: z.string().uuid().nullable().default(null),
+    isSystem: z.boolean().default(false),
+    code: z
+      .string()
+      .trim()
+      .min(2)
+      .max(64)
+      .regex(/^[A-Z0-9_]+$/, 'Account code must be UPPER_SNAKE_CASE'),
+    name: z.string().trim().min(2).max(120),
+    accountType: ledgerAccountTypeSchema,
+    currency: currencySchema,
+  })
+  .strict();
+
+export const updateLedgerAccountStatusSchema = z
+  .object({
+    isActive: z.boolean(),
+  })
+  .strict();
+
+export const reverseLedgerTransactionSchema = z
+  .object({
+    reason: z.string().trim().min(3).max(500),
+  })
+  .strict();
+
+export const listLedgerTransactionsQuerySchema = z.object({
+  transactionType: ledgerTransactionTypeSchema.optional(),
+  currency: currencySchema.optional(),
+  paymentId: z.string().uuid().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+export const listLedgerEntriesQuerySchema = z.object({
+  accountId: z.string().uuid().optional(),
+  direction: z.enum(['DEBIT', 'CREDIT']).optional(),
+  currency: currencySchema.optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+// ---------------------------------------------------------------------------
+// Phase 7: Refund Management Schemas
+// ---------------------------------------------------------------------------
+
+export const refundStatusSchema = z.enum([
+  'PENDING',
+  'PROCESSING',
+  'SUCCEEDED',
+  'FAILED',
+  'UNKNOWN',
+]);
+
+export const createRefundSchema = z
+  .object({
+    paymentId: z.string().uuid(),
+    amountMinor: positiveMinorAmountSchema,
+    reason: z.string().trim().min(2).max(500).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict();
+
+export const listRefundsQuerySchema = z.object({
+  paymentId: z.string().uuid().optional(),
+  status: refundStatusSchema.optional(),
+  currency: currencySchema.optional(),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });

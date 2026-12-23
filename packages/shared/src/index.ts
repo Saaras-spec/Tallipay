@@ -47,6 +47,7 @@ export const API_KEY_SCOPE = {
   API_KEYS_READ: 'api_keys:read',
   API_KEYS_WRITE: 'api_keys:write',
   AUDIT_READ: 'audit:read',
+  LEDGER_READ: 'ledger:read',
   PAYMENTS_READ: 'payments:read',
   PAYMENTS_WRITE: 'payments:write',
   REFUNDS_WRITE: 'refunds:write',
