@@ -20,6 +20,22 @@ export interface AuthConfig {
   jwtAudience: string;
 }
 
+export interface KafkaConfig {
+  brokers: string[];
+  clientId: string;
+  connectionTimeoutMs: number;
+  requestTimeoutMs: number;
+}
+
+export interface OutboxWorkerConfig {
+  pollIntervalMs: number;
+  batchSize: number;
+  leaseMs: number;
+  maxRetries: number;
+  baseRetryMs: number;
+  maxRetryMs: number;
+}
+
 export function loadBaseRuntimeConfig(
   env: Record<string, string | undefined> = {},
 ): BaseRuntimeConfig {
@@ -43,5 +59,39 @@ export function loadAuthConfig(
     jwtRefreshTtlSeconds: Number(env.JWT_REFRESH_TTL_SECONDS ?? 604800),
     jwtIssuer: env.JWT_ISSUER ?? 'tallipay-api',
     jwtAudience: env.JWT_AUDIENCE ?? 'tallipay-clients',
+  };
+}
+
+export function loadKafkaConfig(
+  env: Record<string, string | undefined> = process.env,
+): KafkaConfig {
+  const rawBrokers = env.KAFKA_BROKERS ?? 'localhost:9092';
+  const brokers = rawBrokers
+    .split(',')
+    .map((b) => b.trim())
+    .filter((b) => b.length > 0);
+
+  if (brokers.length === 0) {
+    throw new Error('KAFKA_BROKERS must contain at least one broker');
+  }
+
+  return {
+    brokers,
+    clientId: env.KAFKA_CLIENT_ID ?? SERVICE_NAMES.WORKERS,
+    connectionTimeoutMs: Number(env.KAFKA_CONNECTION_TIMEOUT_MS ?? 5000),
+    requestTimeoutMs: Number(env.KAFKA_REQUEST_TIMEOUT_MS ?? 10000),
+  };
+}
+
+export function loadOutboxWorkerConfig(
+  env: Record<string, string | undefined> = process.env,
+): OutboxWorkerConfig {
+  return {
+    pollIntervalMs: Number(env.OUTBOX_POLL_INTERVAL_MS ?? 1000),
+    batchSize: Number(env.OUTBOX_BATCH_SIZE ?? 25),
+    leaseMs: Number(env.OUTBOX_LEASE_MS ?? 30000),
+    maxRetries: Number(env.OUTBOX_MAX_RETRIES ?? 5),
+    baseRetryMs: Number(env.OUTBOX_BASE_RETRY_MS ?? 1000),
+    maxRetryMs: Number(env.OUTBOX_MAX_RETRY_MS ?? 60000),
   };
 }
