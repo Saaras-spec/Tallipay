@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tallipay-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tallipay}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tallipay_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-tallipay}
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - tallipay_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tallipay} -d ${POSTGRES_DB:-tallipay}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  tallipay_pgdata:
