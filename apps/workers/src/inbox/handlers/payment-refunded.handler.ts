@@ -8,6 +8,7 @@ import type {
   InboxEventHandler,
   InboxHandlerContext,
 } from './event-handler.interface';
+import { scheduleWebhookDeliveriesInTx } from '../../webhooks/webhook-scheduler';
 
 /**
  * Downstream handler for `payment.refunded`.
@@ -80,5 +81,7 @@ export class PaymentRefundedHandler implements InboxEventHandler {
         },
       },
     });
+
+    await scheduleWebhookDeliveriesInTx(tx, envelope);
   }
 }

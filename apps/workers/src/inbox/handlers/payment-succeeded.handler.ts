@@ -8,6 +8,7 @@ import type {
   InboxEventHandler,
   InboxHandlerContext,
 } from './event-handler.interface';
+import { scheduleWebhookDeliveriesInTx } from '../../webhooks/webhook-scheduler';
 
 /**
  * Downstream handler for `payment.succeeded`.
@@ -77,5 +78,7 @@ export class PaymentSucceededHandler implements InboxEventHandler {
         },
       },
     });
+
+    await scheduleWebhookDeliveriesInTx(tx, envelope);
   }
 }
