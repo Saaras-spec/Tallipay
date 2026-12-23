@@ -4,11 +4,111 @@ import {
   SERVICE_NAMES,
 } from '@tallipay/config';
 import { disconnectPrisma, prisma } from '@tallipay/database';
-import { createStructuredLogger } from '@tallipay/logger';
+import { createStructuredLogger, type StructuredLogger } from '@tallipay/logger';
 import { MetricsRegistry } from '@tallipay/observability';
-import { KafkaJsProducer } from './kafka/kafka-producer';
+import { KafkaJsProducer, type EventPublisher } from './kafka/kafka-producer';
 import { OutboxPublisherService } from './outbox/outbox-publisher.service';
 import { REQUIRED_KAFKA_TOPICS } from './topics';
+
+export class OutboxWorkerRunner {
+  private stopping = false;
+  private activeSweep: Promise<unknown> | null = null;
+  private stopPromise: Promise<void> | null = null;
+  private loopDoneResolve?: () => void;
+
+  constructor(
+    private readonly service: OutboxPublisherService,
+    private readonly publisher: EventPublisher,
+    private readonly disconnectDb: () => Promise<void>,
+    private readonly logger: StructuredLogger,
+    private readonly pollIntervalMs: number,
+    private readonly shutdownTimeoutMs = 10000,
+  ) {}
+
+  isStopping(): boolean {
+    return this.stopping;
+  }
+
+  async start(): Promise<void> {
+    await this.publisher.connect();
+    await this.publisher.ensureTopics(REQUIRED_KAFKA_TOPICS);
+    this.logger.info('outbox.worker.started', {
+      workerId: this.service.workerId,
+      pollIntervalMs: this.pollIntervalMs,
+    });
+
+    const loopDone = new Promise<void>((resolve) => {
+      this.loopDoneResolve = resolve;
+    });
+
+    try {
+      while (!this.stopping) {
+        try {
+          this.activeSweep = this.service.runOnce();
+          await this.activeSweep;
+        } catch (err) {
+          this.logger.error('outbox.worker.sweep_error', {
+            workerId: this.service.workerId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          this.activeSweep = null;
+        }
+
+        if (!this.stopping) {
+          await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+        }
+      }
+    } finally {
+      this.loopDoneResolve?.();
+    }
+
+    await loopDone;
+  }
+
+  async stop(signal: string): Promise<{ timedOut: boolean }> {
+    if (this.stopPromise) {
+      await this.stopPromise;
+      return { timedOut: false };
+    }
+
+    this.stopping = true;
+    this.logger.info('outbox.worker.shutting_down', {
+      signal,
+      workerId: this.service.workerId,
+      shutdownTimeoutMs: this.shutdownTimeoutMs,
+    });
+
+    let timedOut = false;
+    this.stopPromise = (async () => {
+      if (this.activeSweep) {
+        const timeout = new Promise<'TIMEOUT'>((resolve) =>
+          setTimeout(() => resolve('TIMEOUT'), this.shutdownTimeoutMs),
+        );
+        const result = await Promise.race([
+          this.activeSweep.then(() => 'DONE' as const).catch(() => 'DONE' as const),
+          timeout,
+        ]);
+        if (result === 'TIMEOUT') {
+          timedOut = true;
+          this.logger.warn('outbox.worker.shutdown_timeout', {
+            workerId: this.service.workerId,
+          });
+        }
+      }
+
+      await this.publisher.disconnect().catch(() => undefined);
+      await this.disconnectDb().catch(() => undefined);
+      this.logger.info('outbox.worker.stopped', {
+        workerId: this.service.workerId,
+        timedOut,
+      });
+    })();
+
+    await this.stopPromise;
+    return { timedOut };
+  }
+}
 
 async function main(): Promise<void> {
   const kafkaConfig = loadKafkaConfig(process.env);
@@ -24,41 +124,18 @@ async function main(): Promise<void> {
     logger,
     metrics,
   );
+  const runner = new OutboxWorkerRunner(
+    service,
+    producer,
+    disconnectPrisma,
+    logger,
+    workerConfig.pollIntervalMs,
+  );
 
-  let stopping = false;
-  const shutdown = async (signal: string) => {
-    if (stopping) return;
-    stopping = true;
-    logger.info('outbox.worker.shutting_down', { signal, workerId: service.workerId });
-    await producer.disconnect();
-    await disconnectPrisma();
-  };
+  process.on('SIGINT', () => void runner.stop('SIGINT'));
+  process.on('SIGTERM', () => void runner.stop('SIGTERM'));
 
-  process.on('SIGINT', () => void shutdown('SIGINT'));
-  process.on('SIGTERM', () => void shutdown('SIGTERM'));
-
-  await producer.connect();
-  await producer.ensureTopics(REQUIRED_KAFKA_TOPICS);
-  logger.info('outbox.worker.started', {
-    workerId: service.workerId,
-    pollIntervalMs: workerConfig.pollIntervalMs,
-    batchSize: workerConfig.batchSize,
-    leaseMs: workerConfig.leaseMs,
-  });
-
-  while (!stopping) {
-    try {
-      await service.runOnce();
-    } catch (err) {
-      logger.error('outbox.worker.sweep_error', {
-        workerId: service.workerId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-    if (!stopping) {
-      await new Promise((r) => setTimeout(r, workerConfig.pollIntervalMs));
-    }
-  }
+  await runner.start();
 }
 
 if (require.main === module) {
