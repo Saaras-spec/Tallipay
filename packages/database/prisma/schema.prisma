@@ -647,10 +647,11 @@ model WebhookDelivery {
   id               String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   endpointId       String                @map("endpoint_id") @db.Uuid
   merchantId       String                @map("merchant_id") @db.Uuid
-  outboxEventId    String                @map("outbox_event_id") @db.Uuid
-  eventType        String                @map("event_type")
-  secretVersion    Int?                  @map("secret_version")
-  payload          Json?
+  outboxEventId          String                @map("outbox_event_id") @db.Uuid
+  eventType              String                @map("event_type")
+  secretVersion          Int?                  @map("secret_version")
+  signingSecretEncrypted String?               @map("signing_secret_encrypted")
+  payload                Json?
   correlationId    String?               @map("correlation_id")
   status           WebhookDeliveryStatus @default(PENDING)
   attemptCount     Int                   @default(0) @map("attempt_count")
