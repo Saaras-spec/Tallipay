@@ -110,3 +110,11 @@
 - Added [inbox-kafka.md](file:///d:/PROJECTS/Tallipay/docs/architecture/inbox-kafka.md), `ADR-018` in [decisions.md](file:///d:/PROJECTS/Tallipay/docs/decisions.md), and `start:inbox` instructions in [README.md](file:///d:/PROJECTS/Tallipay/README.md).
 - Verified **6/6** Phase 9 inbox consumer tests + **8/8** Phase 8 outbox tests (**14/14** `@tallipay/workers`), **24/24** DB integrity tests, **27/27** API tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
 
+## Phase 10 Summary (2026-12-23)
+- Added incremental Prisma migrations `20261223090000_phase10_webhooks` and `20261223090001_phase10_webhook_index` (`PROCESSING`/`SUCCEEDED` delivery statuses, `previous_secret_encrypted`/`previous_secret_expires_at`, delivery lease columns, `attempt_history`, and partial `idx_webhook_deliveries_claimable`).
+- Implemented `@tallipay/shared` HMAC-SHA256 signing/verification (`signWebhookPayload`, `verifyWebhookSignature`), AES-256-GCM secret encryption (`encryptWebhookSecret`, `decryptWebhookSecret`), and SSRF/DNS-rebinding validator (`resolveAndValidateWebhookTarget`), plus `WEBHOOKS_READ`/`WEBHOOKS_WRITE` scopes.
+- Implemented `WebhooksModule` (`POST/GET/PATCH/DELETE /api/webhooks/endpoints`, `POST /api/webhooks/endpoints/:id/rotate-secret`, `GET /api/webhooks/deliveries`, `GET /api/webhooks/deliveries/:id`, `POST /api/webhooks/deliveries/:id/redeliver`) with tenant isolation and AuditLog tracking.
+- Integrated atomic `scheduleWebhookDeliveriesInTx()` into `PaymentSucceededHandler` and `PaymentRefundedHandler`, and implemented `WebhookDeliveryService` + `apps/workers/src/webhook-delivery.worker.ts` (`start:webhooks`) with pinned-IP HTTP delivery, jittered retries, lease recovery, and bounded shutdown.
+- Added [phase10-webhooks.md](file:///d:/PROJECTS/Tallipay/docs/architecture/phase10-webhooks.md) and `ADR-019` in [decisions.md](file:///d:/PROJECTS/Tallipay/docs/decisions.md).
+- Verified **30/30** `@tallipay/api` tests (+3 Phase 10 webhook suites), **20/20** `@tallipay/workers` tests (+5 Phase 10 webhook delivery/SSRF/HMAC suites), **24/24** DB integrity tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
+

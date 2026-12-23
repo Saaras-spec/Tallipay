@@ -243,3 +243,18 @@ All significant architectural and engineering decisions for **Tallipay** are rec
 - **Alternatives Rejected**:
   - *In-memory Set or Redis-only deduplication*: Fails across restarts and breaks atomicity with PostgreSQL state.
   - *KafkaJS `autoCommit: true`*: Can advance offsets before PostgreSQL commits or during crashes, causing silent event loss.
+
+---
+
+## ADR-019: Atomic Inbox Webhook Scheduling, AES-256-GCM Secrets & Pinned-IP SSRF Guard
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 10)
+- **Context**: Merchant webhook endpoints are untrusted network destinations that must never block payment capture, leak signing secrets, or allow SSRF/DNS rebinding into internal or cloud-metadata networks.
+- **Decision**:
+  - Schedule `webhook_deliveries` inside the `InboxService` PostgreSQL transaction (`ON CONFLICT (endpoint_id, outbox_event_id) DO NOTHING`) with zero HTTP calls inside DB transactions.
+  - Encrypt endpoint signing secrets with AES-256-GCM (`WEBHOOK_SECRET_ENCRYPTION_KEY`) and return plaintext secrets only once on creation/rotation.
+  - Use `FOR UPDATE SKIP LOCKED` with `lease_token` for concurrent webhook delivery workers.
+  - Mitigate DNS rebinding by validating `dns.lookup({ all: true })` pre-flight and pinning the validated IP in a per-request `http.Agent`/`https.Agent` `lookup` callback with redirects disabled.
+- **Alternatives Rejected**:
+  - *Calling merchant URLs synchronously from Kafka inbox handlers*: Couples consumer throughput and offset commits to slow/down merchant endpoints.
+  - *URL-string-only SSRF validation*: Vulnerable to DNS rebinding and IPv4-mapped IPv6 bypasses.
