@@ -649,6 +649,7 @@ model WebhookDelivery {
   merchantId       String                @map("merchant_id") @db.Uuid
   outboxEventId    String                @map("outbox_event_id") @db.Uuid
   eventType        String                @map("event_type")
+  secretVersion    Int?                  @map("secret_version")
   payload          Json?
   correlationId    String?               @map("correlation_id")
   status           WebhookDeliveryStatus @default(PENDING)
