@@ -120,6 +120,7 @@ enum LedgerEntryDirection {
 
 enum OutboxStatus {
   PENDING
+  PROCESSING
   PUBLISHED
   FAILED
   DLQ
@@ -564,9 +565,12 @@ model OutboxEvent {
   correlationId String       @map("correlation_id")
   payload       Json
   status        OutboxStatus @default(PENDING)
-  attemptCount  Int          @default(0) @map("attempt_count")
-  lastError     String?      @map("last_error")
-  nextRetryAt   DateTime?    @map("next_retry_at") @db.Timestamptz(6)
+  attemptCount   Int          @default(0) @map("attempt_count")
+  lastError      String?      @map("last_error")
+  claimedBy      String?      @map("claimed_by")
+  claimedAt      DateTime?    @map("claimed_at") @db.Timestamptz(6)
+  leaseExpiresAt DateTime?    @map("lease_expires_at") @db.Timestamptz(6)
+  nextRetryAt    DateTime?    @map("next_retry_at") @db.Timestamptz(6)
   publishedAt   DateTime?    @map("published_at") @db.Timestamptz(6)
   createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
 
