@@ -25,6 +25,7 @@ import {
   verifyWebhookSignature,
   WEBHOOK_HEADERS,
 } from '@tallipay/shared';
+import { scheduleWebhookDeliveriesInTx } from '../webhooks/webhook-scheduler';
 import { InboxService } from '../inbox/inbox.service';
 import { PaymentSucceededHandler } from '../inbox/handlers/payment-succeeded.handler';
 import { PaymentRefundedHandler } from '../inbox/handlers/payment-refunded.handler';
@@ -238,6 +239,20 @@ describe('Tallipay Phase 10 Webhook Delivery, HMAC Signing, SSRF & Recovery Test
           dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
         }),
       (err: unknown) => err instanceof WebhookHttpError && err.kind === 'SSRF_BLOCKED',
+    );
+
+    // Mixed public + private DNS resolution must be rejected
+    await assert.rejects(
+      () =>
+        resolveAndValidateWebhookTarget(
+          'https://mixed.attacker.example/hook',
+          { requireHttps: true, allowPrivateNetworkForTest: false },
+          async () => [
+            { address: '93.184.216.34', family: 4 },
+            { address: '10.0.0.1', family: 4 },
+          ],
+        ),
+      SsrfValidationError,
     );
 
     // Redirect to private metadata IP must be blocked without following
@@ -533,6 +548,197 @@ describe('Tallipay Phase 10 Webhook Delivery, HMAC Signing, SSRF & Recovery Test
       await assert.rejects(() => deadSvc.runOnce());
     } finally {
       await deadPrisma.$disconnect().catch(() => undefined);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 6. Audit Regression: In-Flight Secret Rotation, Crash-After-200, & Atomic Rollback
+  // -------------------------------------------------------------------------
+  it('uses snapshotted secret_version during rotation grace period, recovers crash-after-200, and rolls back scheduling atomically', async () => {
+    const receivedEvents: Array<{ eventId: string; sig: string; ts: string; body: string }> = [];
+    const srv = await startLocalServer((req, body, res) => {
+      receivedEvents.push({
+        eventId: String(req.headers[WEBHOOK_HEADERS.EVENT_ID.toLowerCase()]),
+        sig: String(req.headers[WEBHOOK_HEADERS.SIGNATURE.toLowerCase()]),
+        ts: String(req.headers[WEBHOOK_HEADERS.TIMESTAMP.toLowerCase()]),
+        body,
+      });
+      res.writeHead(200);
+      res.end('ok');
+    });
+
+    try {
+      // A. In-flight delivery with secretVersion=1 uses previousSecretEncrypted during grace period
+      const secretV1 = generateWebhookSecret();
+      const secretV2 = generateWebhookSecret();
+      const ep = await prisma.webhookEndpoint.create({
+        data: {
+          merchantId: SEED_MERCHANT_A,
+          url: srv.url,
+          secretEncrypted: encryptWebhookSecret(secretV2, encryptionKey),
+          secretVersion: 2,
+          previousSecretEncrypted: encryptWebhookSecret(secretV1, encryptionKey),
+          previousSecretExpiresAt: new Date(Date.now() + 60_000),
+          subscribedEvents: ['payment.succeeded'],
+          isActive: true,
+        },
+      });
+
+      const outboxRot = await prisma.outboxEvent.create({
+        data: {
+          merchantId: SEED_MERCHANT_A,
+          aggregateType: 'Payment',
+          aggregateId: uid(),
+          eventType: 'payment.succeeded',
+          correlationId: `corr_rot_${uid()}`,
+          payload: { paymentId: uid(), amountMinor: 1000, currency: 'INR' },
+        },
+      });
+      const delRot = await prisma.webhookDelivery.create({
+        data: {
+          endpointId: ep.id,
+          merchantId: SEED_MERCHANT_A,
+          outboxEventId: outboxRot.id,
+          eventType: 'payment.succeeded',
+          secretVersion: 1,
+          payload: { eventId: outboxRot.id },
+          status: 'PENDING',
+        },
+      });
+
+      const svc = new WebhookDeliveryService(prisma, baseCfg, encryptionKey, logger, metrics);
+      await svc.runOnce();
+      const rotReq = receivedEvents.find((e) => e.eventId === outboxRot.id)!;
+      assert.equal(
+        verifyWebhookSignature({
+          secret: secretV1,
+          timestamp: rotReq.ts,
+          rawBody: rotReq.body,
+          signatureHeader: rotReq.sig,
+        }).valid,
+        true,
+      );
+
+      // Expired previous secret must NOT be used; falls back to current secretV2
+      await prisma.webhookEndpoint.update({
+        where: { id: ep.id },
+        data: { previousSecretExpiresAt: new Date(Date.now() - 1000) },
+      });
+      const outboxExp = await prisma.outboxEvent.create({
+        data: {
+          merchantId: SEED_MERCHANT_A,
+          aggregateType: 'Payment',
+          aggregateId: uid(),
+          eventType: 'payment.succeeded',
+          correlationId: `corr_exp_${uid()}`,
+          payload: { paymentId: uid(), amountMinor: 2000, currency: 'INR' },
+        },
+      });
+      await prisma.webhookDelivery.create({
+        data: {
+          endpointId: ep.id,
+          merchantId: SEED_MERCHANT_A,
+          outboxEventId: outboxExp.id,
+          eventType: 'payment.succeeded',
+          secretVersion: 1,
+          payload: { eventId: outboxExp.id },
+          status: 'PENDING',
+        },
+      });
+      await svc.runOnce();
+      const expReq = receivedEvents.find((e) => e.eventId === outboxExp.id)!;
+      assert.equal(
+        verifyWebhookSignature({
+          secret: secretV2,
+          timestamp: expReq.ts,
+          rawBody: expReq.body,
+          signatureHeader: expReq.sig,
+        }).valid,
+        true,
+      );
+      void delRot;
+
+      // B. Worker crash after HTTP 200 before DB finalization -> lease expires -> recovered & deduplicated by eventId
+      const outboxCrash = await prisma.outboxEvent.create({
+        data: {
+          merchantId: SEED_MERCHANT_A,
+          aggregateType: 'Payment',
+          aggregateId: uid(),
+          eventType: 'payment.succeeded',
+          correlationId: `corr_cr_${uid()}`,
+          payload: { paymentId: uid(), amountMinor: 3000, currency: 'INR' },
+        },
+      });
+      const delCrash = await prisma.webhookDelivery.create({
+        data: {
+          endpointId: ep.id,
+          merchantId: SEED_MERCHANT_A,
+          outboxEventId: outboxCrash.id,
+          eventType: 'payment.succeeded',
+          secretVersion: 2,
+          payload: { eventId: outboxCrash.id },
+          status: 'PENDING',
+        },
+      });
+      const claimed = await svc.claimBatch();
+      assert.equal(claimed.length, 1);
+      // Simulate worker 1 sending HTTP 200 and crashing before DB update
+      await deliverPinnedWebhookHttp({
+        url: srv.url,
+        body: JSON.stringify({ eventId: outboxCrash.id }),
+        headers: { [WEBHOOK_HEADERS.EVENT_ID]: outboxCrash.id },
+        connectTimeoutMs: 500,
+        requestTimeoutMs: 1000,
+        maxResponseBytes: 256,
+        allowInsecureHttp: true,
+        allowPrivateNetworkForTest: true,
+      });
+      await prisma.webhookDelivery.update({
+        where: { id: delCrash.id },
+        data: { leaseExpiresAt: new Date(Date.now() - 1000) },
+      });
+      const recRes = await svc.runOnce();
+      assert.equal(recRes.expiredClaims, 1);
+      assert.equal(recRes.succeeded, 1);
+      const crashDeliveries = receivedEvents.filter((e) => e.eventId === outboxCrash.id);
+      assert.equal(crashDeliveries.length, 2);
+
+      // C. Atomic rollback during inbox webhook scheduling leaves 0 deliveries
+      const outboxRb = await prisma.outboxEvent.create({
+        data: {
+          merchantId: SEED_MERCHANT_A,
+          aggregateType: 'Payment',
+          aggregateId: uid(),
+          eventType: 'payment.succeeded',
+          correlationId: `corr_rb_${uid()}`,
+          payload: { paymentId: uid(), amountMinor: 4000, currency: 'INR' },
+        },
+      });
+      await assert.rejects(() =>
+        prisma.$transaction(async (tx) => {
+          const count = await scheduleWebhookDeliveriesInTx(tx, {
+            eventId: outboxRb.id,
+            eventType: 'payment.succeeded',
+            aggregateType: 'Payment',
+            aggregateId: outboxRb.aggregateId,
+            merchantId: SEED_MERCHANT_A,
+            occurredAt: outboxRb.createdAt.toISOString(),
+            schemaVersion: 1,
+            correlationId: outboxRb.correlationId,
+            payload: { paymentId: outboxRb.aggregateId, amountMinor: 4000, currency: 'INR' },
+          });
+          assert.ok(count >= 1);
+          throw new Error('SIMULATED_TX_ROLLBACK');
+        }),
+      );
+      const rbRows = await prisma.webhookDelivery.findMany({
+        where: { outboxEventId: outboxRb.id },
+      });
+      assert.equal(rbRows.length, 0);
+
+      await prisma.webhookEndpoint.update({ where: { id: ep.id }, data: { isActive: false } });
+    } finally {
+      await srv.close();
     }
   });
 });

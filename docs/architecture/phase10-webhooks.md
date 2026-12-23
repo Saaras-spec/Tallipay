@@ -16,7 +16,7 @@ States: `PENDING`, `PROCESSING`, `SUCCEEDED`, `FAILED` (preserving legacy `DELIV
 - `PROCESSING -> SUCCEEDED` (HTTP `2xx`)
 - `PROCESSING -> PENDING` (retryable `408`, `429`, `5xx`, network/timeout/DNS error while `attemptCount < maxAttempts`)
 - `PROCESSING -> FAILED` (permanent `3xx`/`4xx`/SSRF/size-limit or retry exhaustion)
-- `FAILED | SUCCEEDED -> PENDING` (manual redelivery via `POST /api/webhooks/deliveries/:id/redeliver`, preserving `attemptCount` and `attemptHistory`)
+- `FAILED | DLQ -> PENDING` (manual redelivery via `POST /api/webhooks/deliveries/:id/redeliver`, preserving `attemptCount` and `attemptHistory`; `SUCCEEDED`/`DELIVERED` redelivery is rejected with `409 Conflict`)
 
 ## 3. HMAC-SHA256 Signing & Merchant Verification
 
@@ -45,7 +45,8 @@ const result = verifyWebhookSignature({
 
 - Secrets (`whsec_...`) are generated via `crypto.randomBytes(24)` and returned **once** at creation or rotation.
 - Stored encrypted at rest using **AES-256-GCM** (`v1:<iv>:<tag>:<ciphertext>`) via `WEBHOOK_SECRET_ENCRYPTION_KEY`.
-- Rotation (`POST /api/webhooks/endpoints/:id/rotate-secret`) increments `secretVersion` and retains `previousSecretEncrypted` until `previousSecretExpiresAt` (`gracePeriodSeconds`).
+- Rotation (`POST /api/webhooks/endpoints/:id/rotate-secret`) acquires a `FOR UPDATE` row lock, increments `secretVersion`, and retains `previousSecretEncrypted` until `previousSecretExpiresAt` (`gracePeriodSeconds`).
+- `webhook_deliveries.secret_version` is snapshotted at scheduling time so in-flight deliveries deterministically use `previousSecretEncrypted` while `previousSecretExpiresAt > now()` and automatically fall back to `secretEncrypted` once expired.
 
 ## 5. SSRF & Network Protections
 
@@ -59,5 +60,5 @@ const result = verifyWebhookSignature({
 
 ## 6. Known Limitations
 
-- **Grace-period dual signing**: During rotation grace periods, Tallipay signs new attempts with the latest `secretEncrypted`; merchants should verify against both active and previous secrets until `gracePeriodSeconds` elapses.
+- **At-least-once HTTP delivery**: If a worker crashes after the merchant endpoint returns HTTP `200` but before Tallipay commits `SUCCEEDED` in PostgreSQL, the lease expires and another worker delivers the event again; merchants must deduplicate using `X-Tallipay-Event-Id`.
 - **Single-region egress**: Outgoing webhook delivery does not yet use a dedicated egress proxy fleet; SSRF pinning relies on Node.js `http`/`https` Agent `lookup` pinning.

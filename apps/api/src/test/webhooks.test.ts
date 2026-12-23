@@ -336,4 +336,87 @@ describe('Tallipay Phase 10 Webhook Registration, Management & Security Tests', 
     assert.equal(delWithHistory.body.deleted, false);
     assert.equal(delWithHistory.body.isActive, false);
   });
+
+  it('serializes concurrent secret rotations, rejects SUCCEEDED redelivery, and blocks concurrent manual redelivery', async () => {
+    const ep = await request(httpServer)
+      .post('/api/webhooks/endpoints')
+      .set('Authorization', `Bearer ${merchantAToken}`)
+      .send({
+        url: 'https://concurrent-audit.example.com/hook',
+        subscribedEvents: ['payment.succeeded'],
+      })
+      .expect(201);
+
+    // Concurrent secret rotations must serialize cleanly (versions 2 and 3)
+    const [r1, r2] = await Promise.all([
+      request(httpServer)
+        .post(`/api/webhooks/endpoints/${ep.body.id}/rotate-secret`)
+        .set('Authorization', `Bearer ${merchantAToken}`)
+        .send({ gracePeriodSeconds: 300 }),
+      request(httpServer)
+        .post(`/api/webhooks/endpoints/${ep.body.id}/rotate-secret`)
+        .set('Authorization', `Bearer ${merchantAToken}`)
+        .send({ gracePeriodSeconds: 300 }),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.deepEqual([r1.body.secretVersion, r2.body.secretVersion].sort(), [2, 3]);
+
+    // SUCCEEDED delivery cannot be manually redelivered (409 Conflict)
+    const outboxOk = await prisma.outboxEvent.create({
+      data: {
+        merchantId: merchantAId,
+        aggregateType: 'Payment',
+        aggregateId: crypto.randomUUID(),
+        eventType: 'payment.succeeded',
+        correlationId: `corr_ok_${uid()}`,
+        payload: { paymentId: crypto.randomUUID(), amountMinor: 1000, currency: 'INR' },
+      },
+    });
+    const okDelivery = await prisma.webhookDelivery.create({
+      data: {
+        endpointId: ep.body.id,
+        merchantId: merchantAId,
+        outboxEventId: outboxOk.id,
+        eventType: 'payment.succeeded',
+        status: 'SUCCEEDED',
+        attemptCount: 1,
+      },
+    });
+    await request(httpServer)
+      .post(`/api/webhooks/deliveries/${okDelivery.id}/redeliver`)
+      .set('Authorization', `Bearer ${merchantAToken}`)
+      .expect(409);
+
+    // Concurrent manual redelivery on FAILED -> one 200, one 409
+    const outboxFail = await prisma.outboxEvent.create({
+      data: {
+        merchantId: merchantAId,
+        aggregateType: 'Payment',
+        aggregateId: crypto.randomUUID(),
+        eventType: 'payment.succeeded',
+        correlationId: `corr_cf_${uid()}`,
+        payload: { paymentId: crypto.randomUUID(), amountMinor: 1000, currency: 'INR' },
+      },
+    });
+    const failDelivery = await prisma.webhookDelivery.create({
+      data: {
+        endpointId: ep.body.id,
+        merchantId: merchantAId,
+        outboxEventId: outboxFail.id,
+        eventType: 'payment.succeeded',
+        status: 'FAILED',
+        attemptCount: 2,
+      },
+    });
+    const [rd1, rd2] = await Promise.all([
+      request(httpServer)
+        .post(`/api/webhooks/deliveries/${failDelivery.id}/redeliver`)
+        .set('Authorization', `Bearer ${merchantAToken}`),
+      request(httpServer)
+        .post(`/api/webhooks/deliveries/${failDelivery.id}/redeliver`)
+        .set('Authorization', `Bearer ${merchantAToken}`),
+    ]);
+    assert.deepEqual([rd1.status, rd2.status].sort(), [200, 409]);
+  });
 });
