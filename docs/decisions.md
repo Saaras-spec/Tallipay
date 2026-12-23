@@ -199,3 +199,18 @@ All significant architectural and engineering decisions for **Tallipay** are rec
 - **Alternatives Rejected**:
   - *Posting ledger entries on refund initiation (`PENDING`)*: Creates ghost ledger reversals if the provider declines the refund.
   - *Allowing in-place retries of `FAILED` refunds*: Violates terminal immutability and risks confusing provider idempotency keys.
+
+---
+
+## ADR-016: Lease-Based Outbox Claiming & At-Least-Once Kafka Publishing
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 8)
+- **Context**: Multiple outbox publisher worker instances must publish `outbox_events` to Kafka concurrently without holding PostgreSQL transactions open during broker network I/O, while recovering safely from mid-flight worker crashes.
+- **Decision**:
+  - Claim events in a short PostgreSQL TX using `FOR UPDATE SKIP LOCKED` and transition them to `PROCESSING` with `claimed_by` and `lease_expires_at`.
+  - Publish outside any DB transaction using `kafkajs` with `idempotent: true` and `acks = -1`, using `aggregateId` as the partition key.
+  - Mark `PUBLISHED` only *after* broker ack. Reclaim expired `PROCESSING` leases automatically.
+  - Explicitly design for **at-least-once** delivery (a crash between Kafka ack and DB `PUBLISHED` update causes a duplicate publish on recovery; Phase 9 consumers deduplicate via `inbox_events`).
+- **Alternatives Rejected**:
+  - *Holding `FOR UPDATE` across Kafka `producer.send()`*: Exhausts PostgreSQL connection pools and blocks concurrent workers during broker latency.
+  - *Claiming exactly-once end-to-end delivery without consumer deduplication*: Unsound across independent PostgreSQL and Kafka failure domains.

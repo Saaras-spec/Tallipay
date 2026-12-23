@@ -10,8 +10,8 @@
 | 4 | Authentication, RBAC, merchant & API key management | **Done** | Argon2id, JWT + refresh rotation w/ reuse detection, RBAC guards, tenant isolation, API keys, Swagger, **7/7** tests pass |
 | 5 | Core payment engine, lifecycle & MockPaymentProvider | **Done** | State machine (incl. `UNKNOWN` & `AUTHORIZED` docs), crash-recoverable idempotency, `MockPaymentProvider`, expiration worker, **8/8** payment tests pass |
 | 6 | Double-entry ledger & atomic payment capture | **Done** | `LedgerModule` (accounts, posting, balances, reversals, APIs), atomic capture+ledger+outbox TX, inactive `INSERT`/`UPDATE` + `FOR SHARE` locking, **7/7** ledger tests pass |
-| 7 | Refund management & lifecycle | **Done (In Review)** | 5-step reservation, `MockPaymentProvider` refunds, atomic `REFUND` ledger + outbox, `UNKNOWN` retention & `/verify`, **5/5** refund suites pass |
-| 8 | Transactional Outbox and Inbox | Pending | Durable event staging + consumer dedup |
+| 7 | Refund management & lifecycle | **Done** | 5-step reservation, `MockPaymentProvider` refunds, atomic `REFUND` ledger + outbox, `UNKNOWN` retention & `/verify`, **5/5** refund suites pass |
+| 8 | Transactional Outbox publisher & Kafka infrastructure | **Done (In Review)** | Apache Kafka 3.9 KRaft Docker, `OutboxPublisherService` (`FOR UPDATE SKIP LOCKED` + lease recovery), `KafkaJsProducer`, **5/5** live worker/Kafka tests pass |
 | 9 | Kafka & background workers | Pending | `apps/workers` entry points |
 | 10 | Retries, DLQ & failure recovery | Pending | Exponential backoff w/ jitter + `UNKNOWN` resolver |
 | 11 | Razorpay Test Mode integration | Pending | Signature & webhook verification |
@@ -87,4 +87,11 @@
 - Implemented `RefundsModule` (`RefundsService`, `RefundsController`) with 5-step `FOR UPDATE` reservation, `CREATE_REFUND` idempotency + crash recovery, atomic `REFUND` ledger posting (`DEBIT Merchant Payable / CREDIT Payment Clearing`) + `payment.refunded` outbox event, and `POST /api/refunds/:refundId/verify`.
 - Added [refund-lifecycle.md](file:///d:/PROJECTS/Tallipay/docs/architecture/refund-lifecycle.md) and `ADR-015`.
 - Verified **27/27** `@tallipay/api` tests (7 Phase 4 + 8 Phase 5 + 7 Phase 6 + 5 Phase 7 suites incl. 5-point atomic rollback & crash recovery), **24/24** `@tallipay/database` integrity tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
+
+## Phase 8 Summary (2026-12-23)
+- Added Apache Kafka 3.9.0 (KRaft single-broker) to `docker-compose.yml` with persistent volume and healthcheck, plus `infrastructure/kafka/create-topics.ps1`.
+- Added incremental Prisma migrations `20261223060000_phase8_outbox_leases` (`PROCESSING` enum, `claimed_by`, `claimed_at`, `lease_expires_at`) and `20261223060001_phase8_outbox_lease_index` (`idx_outbox_lease_recovery`).
+- Updated `@tallipay/config` (`loadKafkaConfig`, `loadOutboxWorkerConfig`), `@tallipay/logger` (`createStructuredLogger` with credential redaction), and `@tallipay/observability` (`MetricsRegistry`).
+- Implemented `KafkaJsProducer` (`idempotent: true`, `acks: -1`), explicit topic mapping (`payment.succeeded`, `payment.refunded`), `buildOutboxEnvelope()`, `OutboxPublisherService` (short claim TX with `FOR UPDATE SKIP LOCKED`, lease recovery, jittered exponential backoff, DLQ), and runnable `apps/workers/src/outbox-publisher.worker.ts`.
+- Verified **5/5** `@tallipay/workers` live PostgreSQL + Kafka integration tests (including 2-worker contention, expired lease recovery, broker failure -> DLQ, malformed event -> DLQ, DB down, and crash-after-Kafka-ack at-least-once recovery), **24/24** DB integrity tests, **27/27** API tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
 
