@@ -94,4 +94,11 @@
 - Updated `@tallipay/config` (`loadKafkaConfig`, `loadOutboxWorkerConfig`), `@tallipay/logger` (`createStructuredLogger` with credential redaction), and `@tallipay/observability` (`MetricsRegistry`).
 - Implemented `KafkaJsProducer` (`idempotent: true`, `acks: -1`), explicit topic mapping (`payment.succeeded`, `payment.refunded`), `buildOutboxEnvelope()`, `OutboxPublisherService` (short claim TX with `FOR UPDATE SKIP LOCKED`, lease recovery, jittered exponential backoff, DLQ), and runnable `apps/workers/src/outbox-publisher.worker.ts`.
 - Verified **5/5** `@tallipay/workers` live PostgreSQL + Kafka integration tests (including 2-worker contention, expired lease recovery, broker failure -> DLQ, malformed event -> DLQ, DB down, and crash-after-Kafka-ack at-least-once recovery), **24/24** DB integrity tests, **27/27** API tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
+- **Phase 8 Hardening (2026-12-23)**:
+  - Added incremental migration `20261223070000_phase8_hardening` (`lease_token UUID`, `failed_at TIMESTAMPTZ`, partial `idx_outbox_aggregate_order`).
+  - Guarded all `PUBLISHED`/`FAILED`/`DLQ` finalizations by `(id, status='PROCESSING', claimed_by, lease_token)` with `tallipay_outbox_stale_worker_ignored_total` metric.
+  - Enforced per-aggregate FIFO head-of-line claiming in `claimBatch()` while keeping unrelated aggregates parallel.
+  - Extracted `OutboxWorkerRunner` with bounded `shutdownTimeoutMs` on `SIGINT`/`SIGTERM` and clean Kafka/Prisma disconnect.
+  - Updated [outbox-kafka.md](file:///d:/PROJECTS/Tallipay/docs/architecture/outbox-kafka.md) and added `ADR-017` in [decisions.md](file:///d:/PROJECTS/Tallipay/docs/decisions.md).
+  - Verified **8/8** `@tallipay/workers` tests, **24/24** DB integrity tests, **27/27** API tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
 

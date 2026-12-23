@@ -214,3 +214,17 @@ All significant architectural and engineering decisions for **Tallipay** are rec
 - **Alternatives Rejected**:
   - *Holding `FOR UPDATE` across Kafka `producer.send()`*: Exhausts PostgreSQL connection pools and blocks concurrent workers during broker latency.
   - *Claiming exactly-once end-to-end delivery without consumer deduplication*: Unsound across independent PostgreSQL and Kafka failure domains.
+
+---
+
+## ADR-017: Outbox `lease_token`, Per-Aggregate FIFO Ordering & Bounded Shutdown
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 8 Hardening)
+- **Context**: `claimed_by` alone cannot prevent a restarted or slow worker from overwriting a newer worker's `PUBLISHED`, `FAILED`, or `DLQ` state after lease expiry; Kafka partition keys only guarantee partition order once published, not multi-worker claim order; and `SIGINT`/`SIGTERM` must drain in-flight work within a bounded timeout.
+- **Decision**:
+  - Add `lease_token` (UUID generated per claim) and `failed_at` (`TIMESTAMPTZ`) on `outbox_events`. Every `PUBLISHED`, `FAILED`, and `DLQ` update requires `(id, status = 'PROCESSING', claimed_by, lease_token)`.
+  - Enforce strict per-aggregate FIFO claiming via a `NOT EXISTS` head-of-line check in `claimBatch()` backed by partial index `idx_outbox_aggregate_order` (`(aggregate_id, created_at, id) WHERE status <> 'PUBLISHED'`).
+  - Extract `OutboxWorkerRunner` to stop new claims on `SIGINT`/`SIGTERM`, await the active sweep up to `shutdownTimeoutMs`, and disconnect Kafka and Prisma cleanly.
+- **Alternatives Rejected**:
+  - *Global single-worker serialization*: Sacrifices horizontal throughput for unrelated aggregates.
+  - *Unbounded shutdown wait*: Risks hanging container termination if a Kafka broker call stalls indefinitely.
