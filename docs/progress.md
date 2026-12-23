@@ -8,9 +8,9 @@
 | 2 | Repository & monorepo foundation setup | **Done (In Review)** | Root configs, 11 JS/TS workspaces, `apps/fraud-ml`, Postgres Docker Compose; `build` & `typecheck` pass |
 | 3 | Database design, Prisma schema & custom SQL migrations | **Done** | 22 tables, 3 migrations (incl. Phase 3 hardening), Postgres 16 on 5433, seed idempotent, **22/22** integrity tests pass |
 | 4 | Authentication, RBAC, merchant & API key management | **Done** | Argon2id, JWT + refresh rotation w/ reuse detection, RBAC guards, tenant isolation, API keys, Swagger, **7/7** tests pass |
-| 5 | Core payment engine, lifecycle & MockPaymentProvider | **Done (In Review)** | State machine (incl. `UNKNOWN` & `AUTHORIZED` docs), crash-recoverable idempotency, `MockPaymentProvider`, expiration worker, **8/8** payment tests pass |
-| 6 | Mock payment provider, routing abstraction & checkout | Pending | Timeout/delay/failure simulation |
-| 7 | Double-entry ledger service (atomic with capture) | Pending | Single-transaction commit per ADR-002 |
+| 5 | Core payment engine, lifecycle & MockPaymentProvider | **Done** | State machine (incl. `UNKNOWN` & `AUTHORIZED` docs), crash-recoverable idempotency, `MockPaymentProvider`, expiration worker, **8/8** payment tests pass |
+| 6 | Double-entry ledger & atomic payment capture | **Done** | `LedgerModule` (accounts, posting, balances, reversals, APIs), atomic capture+ledger+outbox TX, inactive `INSERT`/`UPDATE` + `FOR SHARE` locking, **7/7** ledger tests pass |
+| 7 | Refund management & lifecycle | **Done (In Review)** | 5-step reservation, `MockPaymentProvider` refunds, atomic `REFUND` ledger + outbox, `UNKNOWN` retention & `/verify`, **5/5** refund suites pass |
 | 8 | Transactional Outbox and Inbox | Pending | Durable event staging + consumer dedup |
 | 9 | Kafka & background workers | Pending | `apps/workers` entry points |
 | 10 | Retries, DLQ & failure recovery | Pending | Exponential backoff w/ jitter + `UNKNOWN` resolver |
@@ -72,4 +72,19 @@
 - Verified **15/15** `@tallipay/api` tests (7 Phase 4 + 8 Phase 5 incl. crash recovery & all 7 `/verify` outcomes), **22/22** `@tallipay/database` integrity tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
 - Added [payment-state-machine.md](file:///d:/PROJECTS/Tallipay/docs/architecture/payment-state-machine.md) documenting `AUTHORIZED` vs. `SUCCEEDED` and why `AUTHORIZED` never triggers ledger posting.
 - Recorded `ADR-012` in [decisions.md](file:///d:/PROJECTS/Tallipay/docs/decisions.md) for stale `IN_PROGRESS` crash recovery and `PROCESSING` lock during provider calls.
+
+## Phase 6 Summary (2026-12-23)
+- Added incremental Prisma migration `20261223030000_phase6_ledger` (`EQUITY` account type, `ledger_accounts.is_active` + `trg_reject_inactive_ledger_account_entry` DB trigger, `ledger_entries.description`, `uq_outbox_payment_succeeded`).
+- Implemented `LedgerModule` (`LedgerAccountService`, `LedgerPostingService`, `LedgerBalanceService`, `LedgerReversalService`, `LedgerService`, `LedgerController`) with PostgreSQL `BIGINT` aggregations, debit/credit-normal balance rules, multi-entry fee-split support, controlled reversals, and merchant tenant isolation.
+- Integrated atomic single-transaction capture in `PaymentsService.commitPaymentCaptureInTx()` (`Payment SUCCEEDED` + `LedgerTransaction POSTED` + `OutboxEvent payment.succeeded`).
+- Added [ledger-accounting.md](file:///d:/PROJECTS/Tallipay/docs/architecture/ledger-accounting.md) and `ADR-013`.
+- Verified **22/22** `@tallipay/api` tests (7 Phase 4 + 8 Phase 5 + 7 Phase 6 incl. 5-point failure-injection rollback & clearing guard), **24/24** `@tallipay/database` integrity tests (incl. inactive `UPDATE` & concurrent deactivation `FOR SHARE`), **9/9** `npm run build`, and **15/15** `npm run typecheck`.
+
+## Phase 7 Summary (2026-12-23)
+- Added incremental Prisma migration `20261223050000_phase7_refunds` (`refunds.metadata`, `uq_outbox_payment_refunded`).
+- Extended `PaymentProvider` and `MockPaymentProvider` with `initiateRefund()`, `getRefundStatus()`, `verifyRefund()` supporting `SUCCESS`, `FAILURE`, `PENDING`, `TIMEOUT`, `PROVIDER_ERROR`, `UNKNOWN`.
+- Updated `PaymentStateMachine` (`SUCCEEDED` / `PARTIALLY_REFUNDED` transitions) and added `RefundStateMachine`.
+- Implemented `RefundsModule` (`RefundsService`, `RefundsController`) with 5-step `FOR UPDATE` reservation, `CREATE_REFUND` idempotency + crash recovery, atomic `REFUND` ledger posting (`DEBIT Merchant Payable / CREDIT Payment Clearing`) + `payment.refunded` outbox event, and `POST /api/refunds/:refundId/verify`.
+- Added [refund-lifecycle.md](file:///d:/PROJECTS/Tallipay/docs/architecture/refund-lifecycle.md) and `ADR-015`.
+- Verified **27/27** `@tallipay/api` tests (7 Phase 4 + 8 Phase 5 + 7 Phase 6 + 5 Phase 7 suites incl. 5-point atomic rollback & crash recovery), **24/24** `@tallipay/database` integrity tests, **9/9** `npm run build`, and **15/15** `npm run typecheck`.
 

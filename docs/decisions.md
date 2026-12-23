@@ -158,3 +158,44 @@ All significant architectural and engineering decisions for **Tallipay** are rec
 - **Alternatives Rejected**:
   - *Infinite polling on `IN_PROGRESS`*: Deadlocks retries permanently after a process crash.
   - *Deleting stale `IN_PROGRESS` rows blindly*: Causes duplicate payments and double charges if the original payment was already sent to the provider.
+
+---
+
+## ADR-013: Atomic Capture + Ledger + Outbox & Ledger-Posting Idempotency
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 6)
+- **Context**: Payment capture must never leave `payments.status = 'SUCCEEDED'` without balanced ledger entries and a `payment.succeeded` outbox event. Furthermore, API-level idempotency (`idempotency_keys`) protects `POST /api/payments`, whereas `POST /api/payments/:id/verify` or concurrent callbacks can still invoke capture confirmation.
+- **Decision**:
+  - Execute `PaymentAttempt` update, `Payment` `SUCCEEDED` update, `LedgerTransaction` (`DRAFT` → entries → `POSTED`), and `OutboxEvent` (`payment.succeeded`) inside **one PostgreSQL transaction** (`commitPaymentCaptureInTx`).
+  - Enforce **ledger-posting idempotency** via `ledger_transactions.reference` (`payment_capture:<paymentId>`) + `uq_outbox_payment_succeeded` partial unique index, distinct from API request idempotency (`idempotency_keys`).
+  - Distinguish internal `PAYMENT_CLEARING` recognition from bank settlement; `AUTHORIZED` holds never trigger ledger posting.
+- **Alternatives Rejected**:
+  - *Async ledger posting via Kafka consumer*: Introduces a window where `SUCCEEDED` payments lack ledger records.
+  - *Application-only balance calculation in memory*: Fails under large ledger volumes; PostgreSQL `SUM(...)` aggregation on `POSTED` transactions scales cleanly.
+
+---
+
+## ADR-014: Inactive Account `UPDATE` Protection, `FOR SHARE` Locking & Clearing Guard
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 6 Hardening)
+- **Context**: An `INSERT`-only trigger on `ledger_entries` could be bypassed by inserting a `DRAFT` entry on an active account and updating `account_id` to an inactive account, or raced by concurrent deactivation. Furthermore, accidentally deactivating a system `PAYMENT_CLEARING` account would break all captures in that currency.
+- **Decision**:
+  - Extend `trg_reject_inactive_ledger_account_entry` to `BEFORE INSERT OR UPDATE OF account_id` with `SELECT is_active ... FOR SHARE` on `ledger_accounts`.
+  - Block deactivating active system `PAYMENT_CLEARING` accounts in `LedgerAccountService.setAccountActiveStatusAdmin()`.
+- **Alternatives Rejected**:
+  - *Application-only `isActive` check*: Vulnerable to concurrent deactivation races between `findMany` and `createMany`.
+
+---
+
+## ADR-015: Atomic Refund Reservation, Strict Lock Ordering & `REFUND` Ledger Posting
+- **Date**: 2026-12-23
+- **Status**: Accepted (Phase 7)
+- **Context**: Concurrent partial refunds against a captured payment must never exceed `payments.amount_minor`, external provider refund calls must not hold DB transactions open, and `UNKNOWN` refunds must block overlapping over-refunds until resolved.
+- **Decision**:
+  - Enforce strict lock order **`payments` (`FOR UPDATE`) → `refunds` (`FOR UPDATE`)** across all refund reservation, finalization, and verification paths.
+  - Reserve `amount_minor` in DB TX #1 by summing `refunded_minor` + active `PENDING`/`PROCESSING`/`UNKNOWN` refunds before calling `provider.initiateRefund()` outside any DB TX.
+  - Retain `UNKNOWN` reservations until `verifyRefund()` resolves them; release only on definitive `FAILED`.
+  - Finalize `SUCCEEDED` refunds atomically in one PostgreSQL transaction (`refunds` `SUCCEEDED` + `payments.refunded_minor` & status + `REFUND` ledger posting `DEBIT Merchant Payable / CREDIT Payment Clearing` + `payment.refunded` `OutboxEvent`).
+- **Alternatives Rejected**:
+  - *Posting ledger entries on refund initiation (`PENDING`)*: Creates ghost ledger reversals if the provider declines the refund.
+  - *Allowing in-place retries of `FAILED` refunds*: Violates terminal immutability and risks confusing provider idempotency keys.
