@@ -26,8 +26,8 @@ Tallipay's Phase 9 consumer layer (`apps/workers`) consumes domain events from A
 
 ## 4. Retry & Poison Message Handling
 
-- **Transient failures** (`TransientInboxError`, temporary DB/lock errors): retried with bounded exponential backoff + jitter (`maxRetries`, `baseRetryMs`, `maxRetryMs`). If exhausted, recorded as `status = 'FAILED'` with `last_error` and `shouldCommitOffset: false`.
-- **Permanent / Poison messages** (`INVALID_JSON`, `INVALID_ENVELOPE`, `UNSUPPORTED_SCHEMA_VERSION`, `UNSUPPORTED_EVENT_TYPE`, `INVALID_PAYLOAD`, `PERMANENT_HANDLER_ERROR`): durably persisted with `status = 'POISON'`, `last_error`, and original `payload` (`poison:<sha256>` key if `eventId` is absent), then acknowledged (`shouldCommitOffset: true`) so poison records do not block partitions indefinitely.
+- **Transient failures** (`TransientInboxError`, temporary DB/lock errors): retried with bounded exponential backoff + jitter (`maxRetries`, `baseRetryMs`, `maxRetryMs`). If exhausted, recorded as `status = 'FAILED'` with `last_error` and `shouldCommitOffset: false`. On Kafka redelivery, `FAILED` rows are reclaimed up to `maxTotalAttempts`; if a persistently failing event exceeds `maxTotalAttempts`, it transitions to `status = 'POISON'` (`[MAX_RETRIES_EXCEEDED]`) and its offset is committed so the partition cannot wedge in an infinite loop.
+- **Permanent / Poison messages** (`INVALID_JSON`, `INVALID_ENVELOPE`, `UNSUPPORTED_SCHEMA_VERSION`, `UNSUPPORTED_EVENT_TYPE`, `INVALID_PAYLOAD`, `PERMANENT_HANDLER_ERROR`): durably persisted with `status = 'POISON'`, `last_error`, and original `payload` (`poison:<sha256-64hex>` key if `eventId` is absent), then acknowledged (`shouldCommitOffset: true`) so poison records do not block partitions indefinitely.
 
 ## 5. Ordering & Crash Recovery
 

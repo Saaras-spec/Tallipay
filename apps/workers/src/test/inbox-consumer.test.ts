@@ -422,6 +422,12 @@ describe('Tallipay Phase 9 Kafka Consumers, Inbox Pattern & Idempotency Tests', 
     const badJson = await svc.processRawMessage('{bad-json', groupId);
     assert.equal(badJson.status, 'POISON');
     assert.equal(badJson.shouldCommitOffset, true);
+    assert.ok(badJson.eventId.startsWith('poison:') && badJson.eventId.length === 'poison:'.length + 64);
+    const savedBadJson = await prisma.inboxEvent.findUniqueOrThrow({
+      where: { consumerGroup_eventId: { consumerGroup: groupId, eventId: badJson.eventId } },
+    });
+    assert.equal(savedBadJson.status, 'POISON');
+    assert.deepEqual(savedBadJson.payload, { rawValue: '{bad-json' });
 
     const badSchemaEnv = makeEnvelope({ schemaVersion: 42 });
     const badSchemaRes = await svc.processRawMessage(JSON.stringify(badSchemaEnv), groupId);
@@ -562,6 +568,112 @@ describe('Tallipay Phase 9 Kafka Consumers, Inbox Pattern & Idempotency Tests', 
       assert.equal(stopRes.timedOut, false);
       assert.equal(runner.isStopping(), true);
       assert.equal(consumer.isRunning(), false);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 7. Audit Regression: FAILED Redelivery Recovery, Bounded Cap & Partition Failure Isolation
+  // -------------------------------------------------------------------------
+  it('recovers FAILED events on Kafka redelivery, caps infinite retries to POISON, and blocks later partition offsets on failure', async () => {
+    // Part A: Bounded cross-delivery retry cap (FAILED -> POISON after maxTotalAttempts)
+    const capGroup = `cap-grp-${uid()}`;
+    const capEnv = makeEnvelope({ eventType: 'payment.succeeded' });
+    const alwaysFailHandler: InboxEventHandler = {
+      eventType: 'payment.succeeded',
+      handle: async () => {
+        throw new TransientInboxError('PERSISTENT_DOWNSTREAM_OUTAGE');
+      },
+    };
+    const capSvc = new InboxService(
+      prisma,
+      { ...baseConsumerCfg, groupId: capGroup, maxRetries: 2, maxTotalAttempts: 4 },
+      logger,
+      metrics,
+      [alwaysFailHandler],
+    );
+
+    // Delivery 1 -> FAILED (attemptCount = 2), shouldCommitOffset = false
+    const d1 = await capSvc.processRawMessage(JSON.stringify(capEnv), capGroup);
+    assert.equal(d1.status, 'FAILED');
+    assert.equal(d1.shouldCommitOffset, false);
+
+    // Delivery 2 -> FAILED (attemptCount = 4), shouldCommitOffset = false
+    const d2 = await capSvc.processRawMessage(JSON.stringify(capEnv), capGroup);
+    assert.equal(d2.status, 'FAILED');
+    assert.equal(d2.shouldCommitOffset, false);
+
+    // Delivery 3 -> exceeds maxTotalAttempts (4) -> POISON, shouldCommitOffset = true
+    const d3 = await capSvc.processRawMessage(JSON.stringify(capEnv), capGroup);
+    assert.equal(d3.status, 'POISON');
+    assert.equal(d3.shouldCommitOffset, true);
+    const savedCap = await prisma.inboxEvent.findUniqueOrThrow({
+      where: { consumerGroup_eventId: { consumerGroup: capGroup, eventId: capEnv.eventId } },
+    });
+    assert.equal(savedCap.status, 'POISON');
+    assert.ok(savedCap.lastError?.includes('MAX_RETRIES_EXCEEDED'));
+
+    // Part B: Live Kafka FAILED redelivery + earlier failed message blocks later message in same partition
+    const partGroup = `part-fail-${uid()}`;
+    const sharedAgg = uid();
+    const e1 = makeEnvelope({ aggregateId: sharedAgg, eventType: 'payment.succeeded' });
+    const e2 = makeEnvelope({ aggregateId: sharedAgg, eventType: 'payment.succeeded' });
+    const processedOrder: string[] = [];
+    let failE1Count = 0;
+
+    const partInbox = new InboxService(
+      prisma,
+      { ...baseConsumerCfg, groupId: partGroup, maxRetries: 1, maxTotalAttempts: 4 },
+      logger,
+      metrics,
+      [
+        {
+          eventType: 'payment.succeeded',
+          handle: async (_tx, env) => {
+            if (env.eventId === e1.eventId && failE1Count < 1) {
+              failE1Count += 1;
+              throw new TransientInboxError('TRANSIENT_E1_FAILURE');
+            }
+            if (env.eventId === e1.eventId || env.eventId === e2.eventId) {
+              processedOrder.push(env.eventId);
+            }
+          },
+        },
+      ],
+    );
+
+    await producer.publish({
+      topic: 'payment.succeeded',
+      key: sharedAgg,
+      value: JSON.stringify(e1),
+      headers: { eventId: e1.eventId, correlationId: e1.correlationId },
+    });
+    await producer.publish({
+      topic: 'payment.succeeded',
+      key: sharedAgg,
+      value: JSON.stringify(e2),
+      headers: { eventId: e2.eventId, correlationId: e2.correlationId },
+    });
+
+    const consumer = new KafkaJsConsumer(
+      kafkaConfig,
+      { ...baseConsumerCfg, groupId: partGroup, maxRetries: 1, maxTotalAttempts: 4 },
+      logger,
+      metrics,
+    );
+    const runner = new InboxConsumerRunner(consumer, partInbox, async () => undefined, logger);
+    await runner.start();
+
+    try {
+      await waitFor(async () => {
+        const rows = await prisma.inboxEvent.findMany({
+          where: { consumerGroup: partGroup, eventId: { in: [e1.eventId, e2.eventId] }, status: 'PROCESSED' },
+        });
+        return rows.length === 2;
+      });
+      // E1 failed on attempt 1 (blocking E2's offset), then recovered on redelivery BEFORE E2!
+      assert.deepEqual(processedOrder, [e1.eventId, e2.eventId]);
+    } finally {
+      await runner.stop('TEST_DONE');
     }
   });
 });
