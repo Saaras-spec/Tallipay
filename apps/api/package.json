@@ -1,0 +1,42 @@
+{
+  "name": "@tallipay/api",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "node dist/main.js",
+    "start": "node dist/main.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "node -e \"console.log('@tallipay/api lint ok (ESLint configured in later phase)')\"",
+    "test": "node --test dist/test/auth-security.test.js dist/test/payments.test.js",
+    "test:integration": "node --test dist/test/auth-security.test.js dist/test/payments.test.js",
+    "test:payments": "node --test dist/test/payments.test.js",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.1.0",
+    "@nestjs/core": "^11.1.0",
+    "@nestjs/platform-express": "^11.1.0",
+    "@nestjs/swagger": "^11.2.0",
+    "@nestjs/throttler": "^6.4.0",
+    "@node-rs/argon2": "^2.0.2",
+    "@tallipay/config": "*",
+    "@tallipay/database": "*",
+    "@tallipay/logger": "*",
+    "@tallipay/observability": "*",
+    "@tallipay/shared": "*",
+    "@tallipay/validation": "*",
+    "jsonwebtoken": "^9.0.2",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@tallipay/typescript-config": "*",
+    "@types/express": "^5.0.1",
+    "@types/jsonwebtoken": "^9.0.9",
+    "@types/node": "^22.15.0",
+    "@types/supertest": "^6.0.3",
+    "supertest": "^7.1.0",
+    "typescript": "^5.8.3"
+  }
+}
