@@ -1,0 +1,30 @@
+{
+  "name": "@tallipay/database",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "node -e \"console.log('@tallipay/database lint ok')\"",
+    "test": "node --test dist/test/db-integrity.test.js",
+    "test:integrity": "node --test dist/test/db-integrity.test.js",
+    "generate": "prisma generate --schema=prisma/schema.prisma",
+    "validate": "prisma validate --schema=prisma/schema.prisma",
+    "migrate:deploy": "prisma migrate deploy --schema=prisma/schema.prisma",
+    "migrate:status": "prisma migrate status --schema=prisma/schema.prisma",
+    "seed": "node dist/seed.js",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@prisma/client": "^6.6.0",
+    "@tallipay/shared": "*"
+  },
+  "devDependencies": {
+    "@tallipay/typescript-config": "*",
+    "@types/node": "^22.15.0",
+    "prisma": "^6.6.0",
+    "typescript": "^5.8.3"
+  }
+}
